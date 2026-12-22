@@ -113,20 +113,25 @@ jobs:
           echo "AR_aarch64_linux_android=${ndk_bin}/llvm-ar" >> "$GITHUB_ENV"
 
       - name: Decode optional release keystore
-        if: ${{ secrets.RUNE_ANDROID_KEYSTORE_B64 != '' }}
         shell: bash
         env:
           KEYSTORE_B64: ${{ secrets.RUNE_ANDROID_KEYSTORE_B64 }}
+          STORE_PASS: ${{ secrets.RUNE_ANDROID_STORE_PASS }}
+          KEY_ALIAS: ${{ secrets.RUNE_ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.RUNE_ANDROID_KEY_PASS }}
         run: |
           set -euo pipefail
-          printf '%s' "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
-          echo "RUNE_ANDROID_KEYSTORE=${RUNNER_TEMP}/release.keystore" >> "$GITHUB_ENV"
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            echo "RUNE_ANDROID_KEYSTORE=${RUNNER_TEMP}/release.keystore" >> "$GITHUB_ENV"
+            if [ -n "${STORE_PASS:-}" ]; then echo "RUNE_ANDROID_STORE_PASS=${STORE_PASS}" >> "$GITHUB_ENV"; fi
+            if [ -n "${KEY_ALIAS:-}" ]; then echo "RUNE_ANDROID_KEY_ALIAS=${KEY_ALIAS}" >> "$GITHUB_ENV"; fi
+            if [ -n "${KEY_PASS:-}" ]; then echo "RUNE_ANDROID_KEY_PASS=${KEY_PASS}" >> "$GITHUB_ENV"; fi
+          else
+            echo "No release keystore secret configured; building with debug signing."
+          fi
 
       - name: Build Android APK
-        env:
-          RUNE_ANDROID_STORE_PASS: ${{ secrets.RUNE_ANDROID_STORE_PASS }}
-          RUNE_ANDROID_KEY_ALIAS: ${{ secrets.RUNE_ANDROID_KEY_ALIAS }}
-          RUNE_ANDROID_KEY_PASS: ${{ secrets.RUNE_ANDROID_KEY_PASS }}
         run: rune android build --release --abi arm64-v8a --out-dir dist/android
 
       - name: Upload Android APK artifact

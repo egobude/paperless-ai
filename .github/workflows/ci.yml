@@ -52,16 +52,17 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Render headless UI snapshots
+      - name: Render headless Desktop & Mobile UI snapshots
         run: |
           mkdir -p snapshots
-          cargo run --locked -- --snap snapshots/send-dark.png --scene send-ready
-          cargo run --locked -- --snap snapshots/settings-light.png --scene settings-light
+          cargo run --locked -- --snap snapshots/desktop-send-dark.png --scene send-ready
+          cargo run --locked -- --snap snapshots/desktop-settings-light.png --scene settings-light
+          cargo run --locked -- --snap snapshots/mobile-send-dark.png --size 412x820 --scene send-ready
 
       - name: Upload UI snapshot artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: paperless-mobile-ui-snapshots
+          name: paperless-ai-ui-snapshots
           path: snapshots/*.png
           if-no-files-found: error
 
@@ -137,12 +138,12 @@ jobs:
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: paperless-mobile-android-arm64
+          name: paperless-ai-android-arm64
           path: dist/android/*.apk
           if-no-files-found: error
 
   desktop-linux:
-    name: Build Linux Desktop Bundle (.deb & .tar.gz)
+    name: Build Linux Desktop App (.deb & .tar.gz)
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -176,7 +177,7 @@ jobs:
       - name: Upload Linux desktop artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: paperless-mobile-linux-x86_64
+          name: paperless-ai-linux-desktop-x86_64
           path: |
             dist/linux/*.deb
             dist/linux/*.tar.gz
@@ -184,7 +185,7 @@ jobs:
           if-no-files-found: error
 
   desktop-windows:
-    name: Build Windows Desktop Bundle (.zip)
+    name: Build Windows Desktop App (.zip)
     needs: test
     runs-on: windows-latest
     timeout-minutes: 35
@@ -218,7 +219,7 @@ jobs:
       - name: Upload Windows desktop artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: paperless-mobile-windows-x86_64
+          name: paperless-ai-windows-desktop-x86_64
           path: |
             dist/windows/*.zip
             dist/windows/*.bundle.json
@@ -242,6 +243,6 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            release-artifacts/paperless-mobile-android-arm64/*.apk
-            release-artifacts/paperless-mobile-linux-x86_64/*
-            release-artifacts/paperless-mobile-windows-x86_64/*
+            release-artifacts/paperless-ai-android-arm64/*.apk
+            release-artifacts/paperless-ai-linux-desktop-x86_64/*
+            release-artifacts/paperless-ai-windows-desktop-x86_64/*

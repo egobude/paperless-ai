@@ -1,6 +1,8 @@
-//! Mobile-first responsive UI for Paperless-AI Mobile & Desktop.
-//! Adapts automatically to Android safe areas & soft keyboard insets while keeping
-//! a clean frameless titlebar (minimize, maximize/restore, close) on Desktop.
+//! Responsive UI for Paperless-AI Desktop (Windows / Linux) and Android Mobile.
+//! - Desktop (`window_size.0 >= 760`): Sidebar + 2-column workspace with native Drag & Drop,
+//!   always-visible AI metadata panel, and custom frameless titlebar.
+//! - Mobile (`window_size.0 < 760` or Android): Edge-to-edge 1-column tab layout with
+//!   safe-area and soft-keyboard insets.
 
 use rune::tok::{self, TextStyle, motion, type_};
 use rune::{
@@ -17,6 +19,8 @@ use crate::state::{
     appearance_from_index, appearance_to_index, format_bytes,
 };
 
+const DESKTOP_BREAKPOINT: f32 = 760.0;
+
 fn resolved_dark(scheme: ColorScheme, cx: &Cx<State>) -> bool {
     match scheme {
         ColorScheme::System => cx.system_dark(),
@@ -25,7 +29,7 @@ fn resolved_dark(scheme: ColorScheme, cx: &Cx<State>) -> bool {
     }
 }
 
-fn pick_documents(tx: &mut Tx) {
+pub fn pick_documents(tx: &mut Tx) {
     let options = FileDialogOptions {
         title: "Dokumente für Paperless-AI auswählen".into(),
         ..FileDialogOptions::default()
@@ -58,15 +62,22 @@ fn pick_photos(tx: &mut Tx) {
 }
 
 #[cfg(not(target_os = "android"))]
-fn desktop_titlebar(t: tok::Theme, accent: Color, k: &Kit, maximized: bool) -> El {
+fn desktop_titlebar(t: tok::Theme, accent: Color, k: &Kit, maximized: bool, full_screen: bool) -> El {
     let mut left = row()
         .key("titlebar-left")
         .center_y()
         .gap(8.0)
         .child(el().size(10.0, 10.0).radius(3.0).fill(accent))
-        .child(text("Paperless-AI").font(type_::TITLE).color(t.text));
+        .child(text("Paperless-AI Desktop").font(type_::TITLE).color(t.text));
 
-    if maximized {
+    if full_screen {
+        left = left.child(
+            Badge::new("Vollbild")
+                .variant(BadgeVariant::Accent)
+                .build(k)
+                .key("window-state"),
+        );
+    } else if maximized {
         left = left.child(
             Badge::new("Maximiert")
                 .variant(BadgeVariant::Accent)
@@ -228,7 +239,9 @@ fn queue_item_row(doc: &QueuedDocument, t: tok::Theme, k: &Kit, uploading: bool)
     let (badge_label, badge_variant) = match &doc.status {
         QueueStatus::Ready => ("Bereit".to_string(), BadgeVariant::Neutral),
         QueueStatus::Uploading => ("Lädt hoch…".to_string(), BadgeVariant::Accent),
-        QueueStatus::Stored { doc_id: Some(n) } => (format!("Gespeichert #{n}"), BadgeVariant::Success),
+        QueueStatus::Stored { doc_id: Some(n) } => {
+            (format!("Gespeichert #{n}"), BadgeVariant::Success)
+        }
         QueueStatus::Stored { doc_id: None } => ("Gespeichert".to_string(), BadgeVariant::Success),
         QueueStatus::Queued => ("In KI-Queue".to_string(), BadgeVariant::Accent),
         QueueStatus::Duplicate { .. } => ("Duplikat".to_string(), BadgeVariant::Warning),
@@ -289,8 +302,7 @@ fn queue_item_row(doc: &QueuedDocument, t: tok::Theme, k: &Kit, uploading: bool)
     r
 }
 
-fn send_tab(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
-    // 1. Intake card: pick documents or scan photos
+fn intake_buttons(t: tok::Theme, accent: Color) -> El {
     let pick_docs_btn = el()
         .key("pick-docs-btn")
         .role("button")
@@ -311,7 +323,7 @@ fn send_tab(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
             col()
                 .center()
                 .gap(2.0)
-                .child(text("Dokumente").font(type_::TITLE).color(t.knob))
+                .child(text("Dokumente wählen").font(type_::TITLE).color(t.knob))
                 .child(
                     text("PDF, Scans, Office")
                         .font(type_::BODY)
@@ -348,33 +360,134 @@ fn send_tab(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
                 ),
         );
 
-    let intake_card = section_card(t, "intake-card", "DOKUMENTE HINZUFÜGEN").child(
-        row()
-            .w_full()
-            .gap(10.0)
-            .child(pick_docs_btn)
-            .child(pick_photos_btn),
-    );
+    row()
+        .w_full()
+        .gap(10.0)
+        .child(pick_docs_btn)
+        .child(pick_photos_btn)
+}
 
-    // 2. Upload queue card
-    let mut queue_card = section_card(t, "queue-card", "WARTESCHLANGE");
-    if s.queue.is_empty() {
-        queue_card = queue_card.child(
-            text("Noch keine Dateien ausgewählt. Tippe oben auf „Dokumente“ oder „Fotos / Galerie“.")
+fn drop_zone(s: &State, t: tok::Theme, accent: Color) -> El {
+    let active = s.drag_over;
+    let fill = if active { accent.alpha(0.14) } else { t.bg };
+    let border = if active { accent } else { t.card_border };
+
+    col()
+        .key("drop-zone")
+        .w_full()
+        .min_h(88.0)
+        .px(16.0)
+        .py(14.0)
+        .center()
+        .gap(4.0)
+        .radius(12.0)
+        .fill(fill)
+        .border(if active { 2.0 } else { 1.0 }, border)
+        .on_drop_files(|s: &mut State, paths, _| {
+            s.drag_over = false;
+            s.enqueue_paths(paths);
+        })
+        .on_drop_hover(|s: &mut State, over, _| {
+            s.drag_over = over;
+        })
+        .child(
+            text(if active {
+                "Dateien jetzt loslassen zum Hinzufügen"
+            } else {
+                "Dateien hierher ziehen (Drag & Drop)"
+            })
+            .font(type_::TITLE)
+            .color(if active { accent } else { t.text }),
+        )
+        .child(
+            text("PDF, Bilder, Scans oder Office-Dokumente direkt aus dem Explorer ablegen")
                 .font(type_::BODY)
                 .color(t.text_secondary)
                 .wrap(),
-        );
+        )
+}
+
+fn queue_card(s: &State, t: tok::Theme, k: &Kit, is_desktop: bool) -> El {
+    let mut card = section_card(t, "queue-card", "WARTESCHLANGE");
+    if s.queue.is_empty() {
+        let hint = if is_desktop {
+            "Noch keine Dateien in der Warteschlange. Ziehe Dateien in das Feld oben oder nutze „Dokumente wählen“ (Ctrl+O)."
+        } else {
+            "Noch keine Dateien ausgewählt. Tippe oben auf „Dokumente wählen“ oder „Fotos / Galerie“."
+        };
+        card = card.child(text(hint).font(type_::BODY).color(t.text_secondary).wrap());
     } else {
         let mut list = col().w_full().gap(8.0);
         for doc in &s.queue {
             list = list.child(queue_item_row(doc, t, k, s.uploading));
         }
-        queue_card = queue_card.child(list);
+        card = card.child(list);
+    }
+    card
+}
+
+fn send_action_row(s: &State, k: &Kit) -> El {
+    let pending = s.pending_count();
+    let send_label = if s.uploading {
+        "Wird hochgeladen…".to_string()
+    } else if pending == 0 {
+        "An Paperless-AI senden".to_string()
+    } else if pending == 1 {
+        "1 Dokument senden".to_string()
+    } else {
+        format!("{pending} Dokumente senden")
+    };
+
+    let mut send_btn = Button::new(send_label)
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Large)
+        .on_press(|s: &mut State| s.start_upload());
+    if pending == 0 || s.uploading {
+        send_btn = send_btn.disabled(true);
     }
 
-    // 3. Optional metadata & AI processing options
-    let mut meta_card = col()
+    let mut action_row = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(send_btn.build(k).key("send-btn").grow(1.0));
+
+    if s.finished_count() > 0 && !s.uploading {
+        action_row = action_row.child(
+            Button::new("Leeren")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Large)
+                .on_press(|s: &mut State| s.clear_finished())
+                .build(k)
+                .key("clear-done-btn"),
+        );
+    }
+    action_row
+}
+
+fn metadata_card(s: &State, t: tok::Theme, accent: Color, k: &Kit, always_expanded: bool) -> El {
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(
+            text("KI-VERARBEITUNG & METADATEN")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        );
+
+    if !always_expanded {
+        header = header.child(
+            Button::new(if s.show_metadata { "Weniger" } else { "Optionen" })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.show_metadata = !s.show_metadata)
+                .build(k)
+                .key("toggle-meta-btn"),
+        );
+    }
+
+    let mut card = col()
         .key("meta-card")
         .w_full()
         .px(16.0)
@@ -383,21 +496,7 @@ fn send_tab(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
         .radius(14.0)
         .fill(t.card)
         .border(1.0, t.card_border)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(text("KI-VERARBEITUNG & METADATEN").font(type_::SECTION).color(t.text_secondary))
-                .child(
-                    Button::new(if s.show_metadata { "Weniger" } else { "Optionen" })
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State| s.show_metadata = !s.show_metadata)
-                        .build(k)
-                        .key("toggle-meta-btn"),
-                ),
-        )
+        .child(header)
         .child(
             row()
                 .w_full()
@@ -431,8 +530,8 @@ fn send_tab(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
                 ),
         );
 
-    if s.show_metadata {
-        meta_card = meta_card
+    if always_expanded || s.show_metadata {
+        card = card
             .child(el().w_full().h(1.0).fill(t.separator))
             .child(
                 Field::new()
@@ -492,45 +591,11 @@ fn send_tab(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
             );
     }
 
-    // 4. Primary Send CTA + Clear finished
-    let pending = s.pending_count();
-    let send_label = if s.uploading {
-        "Wird hochgeladen…".to_string()
-    } else if pending == 0 {
-        "An Paperless-AI senden".to_string()
-    } else if pending == 1 {
-        "1 Dokument an Paperless-AI senden".to_string()
-    } else {
-        format!("{pending} Dokumente an Paperless-AI senden")
-    };
+    card
+}
 
-    let mut send_btn = Button::new(send_label)
-        .variant(ButtonVariant::Contrast)
-        .control_size(ControlSize::Large)
-        .on_press(|s: &mut State| s.start_upload());
-    if pending == 0 || s.uploading {
-        send_btn = send_btn.disabled(true);
-    }
-
-    let mut action_row = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(send_btn.build(k).key("send-btn").grow(1.0));
-
-    if s.finished_count() > 0 && !s.uploading {
-        action_row = action_row.child(
-            Button::new("Erledigte leeren")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut State| s.clear_finished())
-                .build(k)
-                .key("clear-done-btn"),
-        );
-    }
-
-    // 5. Status & recent uploads card
-    let mut status_card = section_card(t, "status-card", "STATUS").child(
+fn status_card(s: &State, t: tok::Theme) -> El {
+    let mut card = section_card(t, "status-card", "STATUS & VERLAUF").child(
         text(s.status_message.clone())
             .font(type_::BODY)
             .color(t.text)
@@ -539,7 +604,7 @@ fn send_tab(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
 
     if !s.recent_uploads.is_empty() {
         let mut hist = col().w_full().gap(4.0).pt(4.0);
-        for (idx, line) in s.recent_uploads.iter().take(4).enumerate() {
+        for (idx, line) in s.recent_uploads.iter().take(5).enumerate() {
             hist = hist.child(
                 text(format!("• {line}"))
                     .key(format!("recent-{idx}"))
@@ -548,32 +613,23 @@ fn send_tab(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
                     .wrap(),
             );
         }
-        status_card = status_card
+        card = card
             .child(el().w_full().h(1.0).fill(t.separator))
             .child(hist);
     }
-
-    col()
-        .key("send-tab")
-        .w_full()
-        .gap(12.0)
-        .child(intake_card)
-        .child(queue_card)
-        .child(meta_card)
-        .child(action_row)
-        .child(status_card)
+    card
 }
 
-fn settings_tab(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) -> El {
+fn settings_content(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) -> El {
     let server_card = section_card(t, "server-card", "PAPERLESS-AI SERVER (STANDALONE)")
         .child(
             Field::new()
                 .label("Server-URL")
-                .suffix("Beispiel: http://192.168.178.10:3000 oder https://paperless.deine-domain.de")
+                .suffix("Beispiel: http://192.168.178.67:30226 oder https://paperless.deine-domain.de")
                 .control(
                     TextInput::new(&s.server_url)
                         .label("Server-URL")
-                        .placeholder("http://192.168.1.10:3000")
+                        .placeholder("http://192.168.178.67:30226")
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.server_url)
                         .on_submit(|s: &mut State, _: &mut Tx| s.test_server_connection())
@@ -652,7 +708,7 @@ fn settings_tab(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) ->
                 .control(
                     TextInput::new(&s.default_tags)
                         .label("Standard-Tags")
-                        .placeholder("z. B. Mobile, Eingang")
+                        .placeholder("z. B. Eingang, Beleg")
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.default_tags)
                         .build(k)
@@ -671,7 +727,11 @@ fn settings_tab(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) ->
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(2.0)
-                        .child(text("Hintergrund-Queue (background=true)").font(type_::LABEL).color(t.text))
+                        .child(
+                            text("Hintergrund-Queue (background=true)")
+                                .font(type_::LABEL)
+                                .color(t.text),
+                        )
                         .child(
                             text("Schnelle Antwort bei vielen Seiten; Verarbeitung läuft asynchron im Archiv.")
                                 .font(type_::BODY)
@@ -758,18 +818,166 @@ fn settings_tab(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) ->
         .child(appearance_card)
 }
 
-pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = resolved_dark(s.appearance, cx);
-    let t = tok::theme(dark);
-    let accent = tok::accent(s.accent_idx, dark);
-    let k = Kit::from_palette(PaletteSeed {
-        bg: t.bg,
-        fg: t.text,
-        accent,
-    });
+fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
+    let nav_item = |key: &'static str, label: &'static str, target: ActiveTab, badge: Option<usize>| {
+        let active = s.tab == target;
+        let mut r = row()
+            .key(key)
+            .role("tab")
+            .label(label)
+            .checked(active)
+            .focusable(true)
+            .w_full()
+            .h(36.0)
+            .px(12.0)
+            .center_y()
+            .justify_between()
+            .radius(8.0)
+            .fill(if active { accent.alpha(0.16) } else { Color::TRANSPARENT })
+            .hover(t.hover)
+            .press(t.press)
+            .on_press(move |s: &mut State| s.tab = target)
+            .child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(if active { accent } else { t.text }),
+            );
+        if let Some(count) = badge.filter(|&c| c > 0) {
+            r = r.child(
+                Badge::new(count.to_string())
+                    .variant(if active {
+                        BadgeVariant::Accent
+                    } else {
+                        BadgeVariant::Neutral
+                    })
+                    .build(k),
+            );
+        }
+        r
+    };
 
-    let [top, right, bottom, left] = cx.safe_area();
-    let bottom_pad = bottom.max(cx.keyboard_inset());
+    col()
+        .key("desktop-sidebar")
+        .w(230.0)
+        .h_full()
+        .px(14.0)
+        .py(18.0)
+        .gap(14.0)
+        .fill(t.card)
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text("Paperless-AI")
+                        .font(TextStyle::new(20.0, 600.0))
+                        .color(t.text),
+                )
+                .child(
+                    text("Desktop Uploader")
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(connection_pill(s, k))
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(nav_item(
+                    "nav-send",
+                    "Dokumente senden",
+                    ActiveTab::Send,
+                    Some(s.pending_count()),
+                ))
+                .child(nav_item(
+                    "nav-settings",
+                    "Einstellungen",
+                    ActiveTab::Settings,
+                    None,
+                )),
+        )
+        .child(el().grow(1.0))
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(
+            col()
+                .gap(4.0)
+                .child(text("SHORTCUTS").font(type_::SECTION).color(t.text_secondary))
+                .child(text("Ctrl+O  Dateien öffnen").font(type_::BODY).color(t.text_secondary))
+                .child(text("Ctrl+,  Einstellungen").font(type_::BODY).color(t.text_secondary))
+                .child(text("F11     Vollbild").font(type_::BODY).color(t.text_secondary))
+                .child(text("Ctrl+Q  Beenden").font(type_::BODY).color(t.text_secondary)),
+        )
+}
+
+fn desktop_layout(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) -> El {
+    let main_area = match s.tab {
+        ActiveTab::Send => {
+            let left_col = col()
+                .key("desktop-send-left")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(14.0)
+                .child(
+                    section_card(t, "intake-card", "DOKUMENTE HINZUFÜGEN")
+                        .child(drop_zone(s, t, accent))
+                        .child(intake_buttons(t, accent)),
+                )
+                .child(queue_card(s, t, k, true))
+                .child(send_action_row(s, k));
+
+            let right_col = col()
+                .key("desktop-send-right")
+                .w(320.0)
+                .gap(14.0)
+                .child(metadata_card(s, t, accent, k, true))
+                .child(status_card(s, t));
+
+            row()
+                .key("desktop-workspace")
+                .w_full()
+                .gap(16.0)
+                .child(left_col)
+                .child(right_col)
+        }
+        ActiveTab::Settings => col()
+            .w_full()
+            .max_w(620.0)
+            .child(settings_content(s, t, dark, accent, k)),
+    };
+
+    let scrollable_main = col()
+        .key("content")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .scroll(ScrollSpec::default())
+        .px(24.0)
+        .py(20.0)
+        .child(main_area);
+
+    row()
+        .key("desktop-shell")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(desktop_sidebar(s, t, accent, k))
+        .child(el().w(1.0).h_full().fill(t.separator))
+        .child(scrollable_main)
+}
+
+fn mobile_layout(
+    s: &State,
+    t: tok::Theme,
+    dark: bool,
+    accent: Color,
+    k: &Kit,
+    safe_area: [f32; 4],
+    keyboard_inset: f32,
+) -> El {
+    let [top, right, bottom, left] = safe_area;
+    let bottom_pad = bottom.max(keyboard_inset);
 
     let header = row()
         .key("app-header")
@@ -791,7 +999,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .color(t.text_secondary),
                 ),
         )
-        .child(connection_pill(s, &k));
+        .child(connection_pill(s, k));
 
     let nav = SegmentedControl::new(&ActiveTab::LABELS, Some(s.tab.as_index()))
         .key("main-tabs")
@@ -801,11 +1009,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_pick(|s: &mut State, idx: usize, _: &mut Tx| {
             s.tab = ActiveTab::from_index(idx);
         })
-        .build(&k);
+        .build(k);
 
     let body = match s.tab {
-        ActiveTab::Send => send_tab(s, t, accent, &k),
-        ActiveTab::Settings => settings_tab(s, t, dark, accent, &k),
+        ActiveTab::Send => col()
+            .key("send-tab")
+            .w_full()
+            .gap(12.0)
+            .child(section_card(t, "intake-card", "DOKUMENTE HINZUFÜGEN").child(intake_buttons(t, accent)))
+            .child(queue_card(s, t, k, false))
+            .child(metadata_card(s, t, accent, k, false))
+            .child(send_action_row(s, k))
+            .child(status_card(s, t)),
+        ActiveTab::Settings => settings_content(s, t, dark, accent, k),
     };
 
     let inner = col()
@@ -817,7 +1033,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(nav)
         .child(body);
 
-    let content = col()
+    col()
         .key("content")
         .w_full()
         .grow(1.0)
@@ -827,17 +1043,52 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pr(16.0 + right)
         .pb(20.0 + bottom_pad)
         .pl(16.0 + left)
-        .child(inner);
+        .child(inner)
+}
 
-    let mut root = col().key("window").w_full().h_full().fill(t.bg);
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let dark = resolved_dark(s.appearance, cx);
+    let t = tok::theme(dark);
+    let accent = tok::accent(s.accent_idx, dark);
+    let k = Kit::from_palette(PaletteSeed {
+        bg: t.bg,
+        fg: t.text,
+        accent,
+    });
+
+    let (win_w, _) = cx.window_size();
+    let is_desktop = !cfg!(target_os = "android") && win_w >= DESKTOP_BREAKPOINT;
+
+    let mut root = col()
+        .key("window")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .on_drop_files(|s: &mut State, paths, _| {
+            s.drag_over = false;
+            s.enqueue_paths(paths);
+        });
 
     #[cfg(not(target_os = "android"))]
     {
         let maximized = cx.is_maximized();
+        let full_screen = cx.is_full_screen();
         root = root
-            .child(desktop_titlebar(t, accent, &k, maximized))
+            .child(desktop_titlebar(t, accent, &k, maximized, full_screen))
             .child(el().w_full().h(1.0).fill(t.separator));
     }
 
-    root.child(content)
+    if is_desktop {
+        root.child(desktop_layout(s, t, dark, accent, &k))
+    } else {
+        root.child(mobile_layout(
+            s,
+            t,
+            dark,
+            accent,
+            &k,
+            cx.safe_area(),
+            cx.keyboard_inset(),
+        ))
+    }
 }

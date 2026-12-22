@@ -1,48 +1,34 @@
-# Paperless-AI Mobile (Rune Android + Desktop)
+# Paperless-AI (Windows/Linux Desktop & Android)
 
-Eine mobile-first App mit [Rune](https://github.com/anomalyco/rune) für **Android & Desktop**, um Dokumente (PDFs, Scans, Fotos) direkt an eine **Paperless-AI Standalone**-Instanz (`POST /api/documents/upload`) zu senden und automatisch per KI verarbeiten zu lassen.
+Eine native GPU-gerenderte App mit [Rune](https://github.com/anomalyco/rune) für **Windows Desktop, Linux Desktop und Android**, um Dokumente (PDFs, Scans, Fotos) direkt an eine **Paperless-AI Standalone**-Instanz (`POST /api/documents/upload`) zu senden.
 
 ## Features
 
-- **Dokument- & Foto-Auswahl:**
-  - **Dokumente** (`Tx::pick_files` / Android Storage Access Framework) für PDFs, Scans, Office & Text
-  - **Fotos / Galerie** (`Tx::pick_photos` / Android Photo Picker) für abfotografierte Belege
+- **Echtes Desktop-Layout (Windows & Linux, `≥ 760 pt`):**
+  - 980×680 Desktop-Fenster mit eigener Titelleiste (Minimieren, Maximieren/Wiederherstellen, Schließen) und gespeicherter Fensterposition
+  - Linke Seitenleiste (Verbindungsstatus, Navigation, Warteschlangen-Zähler, Shortcuts)
+  - 2-Spalten-Arbeitsbereich mit **Drag & Drop direkt aus dem Windows Explorer / Dateimanager** + dauerhaft sichtbarem KI-Metadaten-Panel
+  - Native Menüleiste & Shortcuts (`Ctrl+O`, `Ctrl+,`, `Ctrl+M`, `F11`, `Ctrl+Q`)
+- **Mobiles Layout (Android):**
+  - Responsives 1-Spalten-Tab-Layout mit Safe-Area- & Soft-Keyboard-Insets (`Cx::safe_area()`, `Cx::keyboard_inset()`)
+  - Android Storage Access Framework (`Tx::pick_files`) & Photo Picker (`Tx::pick_photos`)
 - **Paperless-AI Standalone API (`src/api.rs`):**
-  - Direkter `multipart/form-data`-Upload an `POST /api/documents/upload` mit `x-api-key` & `Idempotency-Key`
-  - Verbindungstest über `GET /health` + `GET /api/session`
-  - Optionale Metadaten: Titel, Tags, Korrespondent, Bibliothek, eigener KI-Hinweis (`prompt`), KI-Analyse-Schalter (`skipAnalysis`) und Hintergrund-Queue (`background=true`)
-- **Sicher & mobilgerecht:**
-  - API-Key im System-Keystore (`Credentials::system()` → AndroidKeyStore AES-256-GCM auf Android)
-  - Edge-to-Edge Safe-Area & Soft-Keyboard-Insets (`Cx::safe_area()`, `Cx::keyboard_inset()`), Back-to-Escape
-  - Native Upload-Benachrichtigungen via `rune-notify`
-  - Hell/Dunkel/System-Design + 6 Akzentfarben
+  - `POST /api/documents/upload` (`multipart/form-data`, `x-api-key`, `Idempotency-Key`)
+  - Verbindungstest (`GET /health` + `GET /api/session`)
+  - Sichere API-Key-Speicherung im System-Keystore (Windows Credential Manager, AndroidKeyStore, Linux Secret Service)
 
-## Auf Desktop starten & testen
+## Starten & Testen
 
 ```sh
 cargo run
-# oder im Entwicklungsmodus:
-rune dev
-```
-
-Tests & Headless-Snapshots:
-
-```sh
 cargo test
-cargo run -- --snap preview-send.png --scene send-ready
-cargo run -- --snap preview-settings.png --scene settings-light
+cargo clippy --all-targets -- -D warnings
 ```
 
-## Als Android-APK bauen
+## Artefakte via GitHub Actions
 
-Voraussetzungen für den Android-Build (siehe `rune doctor` / Rune `ANDROID.md`):
-- Rust Android-Target: `rustup target add aarch64-linux-android` (für echte Geräte) bzw. `x86_64-linux-android` (Emulator)
-- Android SDK (`ANDROID_HOME`), Android NDK (`ANDROID_NDK_LATEST_HOME`), JDK (`keytool`) und `kotlinc`
-
-Danach reicht ein einziger Befehl mit `rune-cli`:
-
-```sh
-rune android build --abi arm64-v8a
-# oder direkt auf ein angeschlossenes Gerät/Emulator:
-rune android run --abi arm64-v8a
-```
+Der Workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) erstellt automatisch:
+- **`paperless-ai-windows-desktop-x86_64`** (Windows Desktop `.zip` mit `paperless-ai.exe`)
+- **`paperless-ai-linux-desktop-x86_64`** (Linux Desktop `.deb` & `.tar.gz`)
+- **`paperless-ai-android-arm64`** (Android `.apk`)
+- **`paperless-ai-ui-snapshots`** (Headless Desktop- & Mobile-Screenshots)

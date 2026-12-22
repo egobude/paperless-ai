@@ -1,19 +1,20 @@
 //! Shared application state for Paperless-AI Mobile & Desktop:
 //! upload queue, persistent preferences, secure API-key storage, and upload worker.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::credentials::Credentials;
 use rune::prefs::Prefs;
-use rune::{AppHandle, ColorScheme, FileHandle, TextEdit, Tx};
+use rune::{AppHandle, ColorScheme, FileHandle, TextEdit, Tx, WindowPlacement};
 use rune_notify::Notification;
 
 use crate::api::{self, ServerConfig, UploadFile, UploadItemResult, UploadOptions};
 
-pub const APP_ID: &str = "dev.rune.paperless_mobile";
+pub const APP_ID: &str = "dev.rune.paperless_ai";
 pub const APP_NAME: &str = "Paperless-AI";
-pub const CRED_SERVICE: &str = "dev.rune.paperless_mobile.api_key";
+pub const CRED_SERVICE: &str = "dev.rune.paperless_ai.api_key";
 pub const CRED_ACCOUNT: &str = "paperless-ai";
 pub const NOTIFY_GROUP: &str = "paperless-uploads";
 
@@ -29,6 +30,29 @@ const KEY_RUN_AI: &str = "upload.run_ai_analysis";
 const KEY_BACKGROUND: &str = "upload.background";
 const KEY_APPEARANCE: &str = "ui.appearance";
 const KEY_ACCENT: &str = "ui.accent";
+const KEY_PLACEMENT: &str = "window.main";
+
+pub type SavedPlacement = (
+    (i32, i32),
+    (u32, u32),
+    f64,
+    bool,
+    bool,
+    Option<((i32, i32), (u32, u32))>,
+);
+
+pub fn load_placement(prefs: &Prefs) -> Option<WindowPlacement> {
+    let s = prefs.get::<SavedPlacement>(KEY_PLACEMENT)?;
+    Some(WindowPlacement {
+        position: s.0,
+        content_size: s.1,
+        scale: s.2,
+        maximized: s.3,
+        full_screen: s.4,
+        restore: s.5,
+        ..WindowPlacement::default()
+    })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -151,6 +175,7 @@ pub struct State {
     // Document queue & status
     pub next_doc_id: u64,
     pub queue: Vec<QueuedDocument>,
+    pub drag_over: bool,
     pub uploading: bool,
     pub status_message: String,
     pub recent_uploads: Vec<String>,
@@ -217,6 +242,7 @@ impl State {
             doc_prompt: TextEdit::new(""),
             next_doc_id: 1,
             queue: Vec::new(),
+            drag_over: false,
             uploading: false,
             status_message: if configured {
                 "Dokumente oder Fotos auswählen und direkt an Paperless-AI senden.".to_string()
@@ -326,6 +352,35 @@ impl State {
         } else if count > 1 {
             self.status_message = format!("{count} Dokumente zur Warteschlange hinzugefügt.");
         }
+    }
+
+    pub fn enqueue_paths(&mut self, paths: &[PathBuf]) {
+        let handles: Vec<FileHandle> = paths
+            .iter()
+            .filter(|p| p.is_file())
+            .map(FileHandle::from_path)
+            .collect();
+        if handles.is_empty() {
+            if !paths.is_empty() {
+                self.status_message =
+                    "Ordner können nicht direkt hochgeladen werden – bitte Dateien ziehen.".to_string();
+            }
+            return;
+        }
+        self.enqueue_handles(handles);
+    }
+
+    pub fn record_placement(&self, p: WindowPlacement) {
+        let encoded: SavedPlacement = (
+            p.position,
+            p.content_size,
+            p.scale,
+            p.maximized,
+            p.full_screen,
+            p.restore,
+        );
+        let mut guard = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = guard.set(KEY_PLACEMENT, &encoded);
     }
 
     pub fn remove_queued(&mut self, id: u64) {

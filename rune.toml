@@ -1,0 +1,13 @@
+[dev]
+patch = ["src/view.rs", "src/ui/**/*.rs"]
+features = []
+bin = "paperless-mobile"
+
+[android]
+compact = false
+
+[bundle]
+name = "Paperless-AI"
+id = "dev.rune.paperless_mobile"
+icon = "assets/paperless-mobile.png"
+category = "Office"

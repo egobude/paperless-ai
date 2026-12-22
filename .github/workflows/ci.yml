@@ -1,0 +1,242 @@
+name: CI & Build Artifacts
+
+on:
+  push:
+    branches: [main, master, dev]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUNE_REV: b1b782cfa83f8a9c547f95f004a65a5206be3f8a
+
+jobs:
+  test:
+    name: Test, Clippy & UI Snapshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux runtime libraries for headless rendering
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libwayland-client0 \
+            mesa-vulkan-drivers
+
+      - name: Setup Rust stable toolchain
+        run: |
+          rustup toolchain install stable --component clippy,rustfmt
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test-linux
+          cache-on-failure: true
+
+      - name: Run unit & mock upload tests
+        run: cargo test --locked
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Render headless UI snapshots
+        run: |
+          mkdir -p snapshots
+          cargo run --locked -- --snap snapshots/send-dark.png --scene send-ready
+          cargo run --locked -- --snap snapshots/settings-light.png --scene settings-light
+
+      - name: Upload UI snapshot artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: paperless-mobile-ui-snapshots
+          path: snapshots/*.png
+          if-no-files-found: error
+
+  android-apk:
+    name: Build Android APK (arm64-v8a)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable + Android arm64 target
+        run: |
+          rustup toolchain install stable
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-arm64-release
+          cache-on-failure: true
+
+      - name: Cache rune-cli binary
+        id: cache-rune-cli
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/rune
+          key: rune-cli-linux-${{ env.RUNE_REV }}
+
+      - name: Install rune-cli
+        if: steps.cache-rune-cli.outputs.cache-hit != 'true'
+        run: cargo install --git https://github.com/anomalyco/rune --rev "${RUNE_REV}" rune-cli
+
+      - name: Verify Rune pins
+        run: rune check --pins-only
+
+      - name: Configure Android NDK C toolchain for native dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_root="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "${ndk_root}" ]; then
+            echo "Android NDK not found in runner environment" >&2
+            exit 1
+          fi
+          ndk_bin="${ndk_root}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc_path=$(ls -1 "${ndk_bin}/aarch64-linux-android"*-clang | sort -V | tail -n 1)
+          echo "CC_aarch64_linux_android=${cc_path}" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=${ndk_bin}/llvm-ar" >> "$GITHUB_ENV"
+
+      - name: Decode optional release keystore
+        if: ${{ secrets.RUNE_ANDROID_KEYSTORE_B64 != '' }}
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.RUNE_ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+          echo "RUNE_ANDROID_KEYSTORE=${RUNNER_TEMP}/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build Android APK
+        env:
+          RUNE_ANDROID_STORE_PASS: ${{ secrets.RUNE_ANDROID_STORE_PASS }}
+          RUNE_ANDROID_KEY_ALIAS: ${{ secrets.RUNE_ANDROID_KEY_ALIAS }}
+          RUNE_ANDROID_KEY_PASS: ${{ secrets.RUNE_ANDROID_KEY_PASS }}
+        run: rune android build --release --abi arm64-v8a --out-dir dist/android
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: paperless-mobile-android-arm64
+          path: dist/android/*.apk
+          if-no-files-found: error
+
+  desktop-linux:
+    name: Build Linux Desktop Bundle (.deb & .tar.gz)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        run: |
+          rustup toolchain install stable
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-linux-release
+          cache-on-failure: true
+
+      - name: Cache rune-cli binary
+        id: cache-rune-cli
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/rune
+          key: rune-cli-linux-${{ env.RUNE_REV }}
+
+      - name: Install rune-cli
+        if: steps.cache-rune-cli.outputs.cache-hit != 'true'
+        run: cargo install --git https://github.com/anomalyco/rune --rev "${RUNE_REV}" rune-cli
+
+      - name: Build Linux desktop bundles
+        run: rune bundle --format deb,tar-gz --out-dir dist/linux
+
+      - name: Upload Linux desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: paperless-mobile-linux-x86_64
+          path: |
+            dist/linux/*.deb
+            dist/linux/*.tar.gz
+            dist/linux/*.bundle.json
+          if-no-files-found: error
+
+  desktop-windows:
+    name: Build Windows Desktop Bundle (.zip)
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        run: |
+          rustup toolchain install stable
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-windows-release
+          cache-on-failure: true
+
+      - name: Cache rune-cli binary
+        id: cache-rune-cli
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/rune.exe
+          key: rune-cli-windows-${{ env.RUNE_REV }}
+
+      - name: Install rune-cli
+        if: steps.cache-rune-cli.outputs.cache-hit != 'true'
+        run: cargo install --git https://github.com/anomalyco/rune --rev "$env:RUNE_REV" rune-cli
+
+      - name: Build Windows desktop bundle
+        run: rune bundle --format win-zip --out-dir dist/windows
+
+      - name: Upload Windows desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: paperless-mobile-windows-x86_64
+          path: |
+            dist/windows/*.zip
+            dist/windows/*.bundle.json
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android-apk, desktop-linux, desktop-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Create GitHub Release with attached artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-artifacts/paperless-mobile-android-arm64/*.apk
+            release-artifacts/paperless-mobile-linux-x86_64/*
+            release-artifacts/paperless-mobile-windows-x86_64/*

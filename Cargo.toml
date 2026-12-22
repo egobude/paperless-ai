@@ -1,0 +1,29 @@
+[package]
+name = "paperless-mobile"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+hot = ["rune/hot"]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "b1b782cfa83f8a9c547f95f004a65a5206be3f8a", features = ["native-file-dialog"] }
+rune-json = { git = "https://github.com/anomalyco/rune", rev = "b1b782cfa83f8a9c547f95f004a65a5206be3f8a" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "b1b782cfa83f8a9c547f95f004a65a5206be3f8a", default-features = false }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "b1b782cfa83f8a9c547f95f004a65a5206be3f8a" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true

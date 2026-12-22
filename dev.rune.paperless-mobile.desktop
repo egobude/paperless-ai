@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Paperless-AI
+Comment=Dokumente & Scans direkt an Paperless-AI senden
+Exec=paperless-mobile
+Icon=dev.rune.paperless_mobile
+Terminal=false
+Categories=Office;Utility;
+StartupWMClass=dev.rune.paperless_mobile

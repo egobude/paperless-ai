@@ -12,6 +12,12 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <queries>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+    </queries>
+
     <application
         android:label="Paperless-AI"
         android:icon="@mipmap/ic_launcher"
@@ -23,7 +29,7 @@
             android:name="androidx.window.extensions"
             android:required="false" />
         <activity
-            android:name="dev.rune.RuneActivity"
+            android:name="dev.rune.paperless_ai.PaperlessActivity"
             android:exported="true"
             android:hardwareAccelerated="false"
             android:windowSoftInputMode="adjustNothing"
@@ -79,6 +85,11 @@
         <provider
             android:name="dev.rune.RuneShareProvider"
             android:authorities="dev.rune.paperless_ai.rune.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <provider
+            android:name="dev.rune.paperless_ai.CameraCaptureProvider"
+            android:authorities="dev.rune.paperless_ai.camera"
             android:exported="false"
             android:grantUriPermissions="true" />
     </application>

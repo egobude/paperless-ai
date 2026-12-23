@@ -5,6 +5,7 @@ bin = "paperless-ai"
 
 [android]
 compact = false
+sources = ["android/kotlin"]
 
 [bundle]
 name = "Paperless-AI"

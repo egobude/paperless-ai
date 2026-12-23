@@ -360,7 +360,9 @@ pub fn start() {
     #[allow(unused_mut)]
     let mut app = App::new(spec)
         .color_scheme(initial_scheme)
-        .on_share(|s: &mut State, shared: SharedContent, _| s.handle_shared_content(&shared))
+        .on_share(|s: &mut State, shared: SharedContent, tx: &mut Tx| {
+            s.handle_shared_content(&shared, tx);
+        })
         .on_open_files(|s: &mut State, paths, _| {
             s.tab = ActiveTab::Send;
             s.enqueue_paths(paths);
@@ -419,6 +421,7 @@ mod tests {
         rt.set_keyboard_inset(280.0);
         rt.frame(0.0);
 
+        assert!(rt.find("pick-camera-btn").is_some());
         assert!(rt.find("pick-docs-btn").is_some());
         assert!(rt.find("pick-photos-btn").is_some());
         assert!(rt.find("send-btn").is_some());
@@ -529,6 +532,9 @@ mod tests {
         assert!(manifest.contains("android.permission.INTERNET"));
         assert!(manifest.contains("android.permission.ACCESS_NETWORK_STATE"));
         assert!(manifest.contains(r#"android:icon="@mipmap/ic_launcher""#));
+        assert!(manifest.contains("android.media.action.IMAGE_CAPTURE"));
+        assert!(manifest.contains("dev.rune.paperless_ai.PaperlessActivity"));
+        assert!(manifest.contains("dev.rune.paperless_ai.CameraCaptureProvider"));
         assert!(manifest.contains("android.intent.action.SEND"));
         assert!(manifest.contains("android.intent.action.SEND_MULTIPLE"));
         assert!(manifest.contains(r#"android:value="paperless_ai""#));
@@ -543,24 +549,42 @@ mod tests {
         assert_eq!(s.doc_tags.text, "Steuer, Beleg");
         assert!(!s.doc_prompt.text.is_empty());
 
+        let mut rt = Runtime::new(s, view::view, (390.0, 844.0), Env::new(true, 3.0));
+        rt.frame(0.0);
+
         let shared = SharedContent::new()
             .with_subject("Telekom Rechnung")
             .with_file(
                 FileHandle::from_bytes("telekom.pdf", b"%PDF-1.4".to_vec())
                     .with_mime("application/pdf"),
             );
-        s.handle_shared_content(&shared);
-        assert_eq!(s.tab, ActiveTab::Send);
-        assert_eq!(s.doc_title.text, "Telekom Rechnung");
-        assert_eq!(s.pending_count(), 1);
+        rt.update(|s, tx| s.handle_shared_content(&shared, tx));
+        assert_eq!(rt.state.tab, ActiveTab::Send);
+        assert_eq!(rt.state.doc_title.text, "Telekom Rechnung");
+        assert_eq!(rt.state.pending_count(), 1);
 
-        populate_demo_documents(&mut s, true);
-        s.begin_edit_document();
-        assert!(s.editing_doc);
-        assert_eq!(s.edit_correspondent.text, "Stadtwerke Münster");
-        s.edit_title = rune::TextEdit::new("Stromrechnung 2026 (Geprüft)");
-        s.save_edit_document();
-        assert!(!s.editing_doc);
-        assert_eq!(s.documents[0].title, "Stromrechnung 2026 (Geprüft)");
+        // Multi-page ephemeral camera capture ingests into RAM without altering doc_title.
+        let camera_batch = SharedContent::new()
+            .with_subject(crate::state::CAMERA_EPHEMERAL_SUBJECT)
+            .with_file(
+                FileHandle::from_bytes("Kamera_20261223_Seite_1.jpg", vec![0xFF, 0xD8, 0xFF, 0xD9])
+                    .with_mime("image/jpeg"),
+            )
+            .with_file(
+                FileHandle::from_bytes("Kamera_20261223_Seite_2.jpg", vec![0xFF, 0xD8, 0xFF, 0xD9])
+                    .with_mime("image/jpeg"),
+            );
+        rt.update(|s, tx| s.handle_shared_content(&camera_batch, tx));
+        assert_eq!(rt.state.doc_title.text, "Telekom Rechnung");
+        assert_eq!(rt.state.pending_count(), 3);
+
+        populate_demo_documents(&mut rt.state, true);
+        rt.state.begin_edit_document();
+        assert!(rt.state.editing_doc);
+        assert_eq!(rt.state.edit_correspondent.text, "Stadtwerke Münster");
+        rt.state.edit_title = rune::TextEdit::new("Stromrechnung 2026 (Geprüft)");
+        rt.state.save_edit_document();
+        assert!(!rt.state.editing_doc);
+        assert_eq!(rt.state.documents[0].title, "Stromrechnung 2026 (Geprüft)");
     }
 }

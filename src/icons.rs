@@ -350,3 +350,15 @@ pub fn edit(size: f32, color: Color) -> El {
 pub fn check(size: f32, color: Color) -> El {
     stroke_icon(&["M5 12.5 L10 17.5 L19.5 7"], size, color)
 }
+
+/// Camera icon (Ephemeral multi-page document camera scan on Android).
+pub fn camera(size: f32, color: Color) -> El {
+    stroke_icon(
+        &[
+            "M4 8 H7 L9 5 H15 L17 8 H20 A2 2 0 0 1 22 10 V18 A2 2 0 0 1 20 20 H4 A2 2 0 0 1 2 18 V10 A2 2 0 0 1 4 8 Z",
+            "M12 10.5 A3.5 3.5 0 1 0 12 17.5 A3.5 3.5 0 1 0 12 10.5 Z",
+        ],
+        size,
+        color,
+    )
+}

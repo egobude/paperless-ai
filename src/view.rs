@@ -432,7 +432,8 @@ fn queue_item_row(
     r
 }
 
-fn intake_buttons(t: tok::Theme, accent: Color) -> El {
+fn intake_buttons(t: tok::Theme, accent: Color, include_camera: bool) -> El {
+    let docs_primary = !include_camera;
     let pick_docs_btn = row()
         .key("pick-docs-btn")
         .role("button")
@@ -440,26 +441,35 @@ fn intake_buttons(t: tok::Theme, accent: Color) -> El {
         .focusable(true)
         .grow(1.0)
         .min_w(0.0)
-        .min_h(56.0)
+        .min_h(54.0)
         .px(14.0)
         .py(10.0)
         .center()
         .gap(10.0)
         .radius(12.0)
-        .fill(accent)
-        .hover(accent.alpha(0.9))
+        .fill(if docs_primary { accent } else { t.bg })
+        .border(if docs_primary { 0.0 } else { 1.0 }, t.card_border)
+        .hover(if docs_primary { accent.alpha(0.9) } else { t.hover })
         .press(t.press)
         .motion(motion::SNAPPY)
         .on_press(|_: &mut State, tx: &mut Tx| pick_documents(tx))
-        .child(icons::file_plus(20.0, t.knob))
+        .child(icons::file_plus(19.0, if docs_primary { t.knob } else { accent }))
         .child(
             col()
                 .gap(2.0)
-                .child(text("Dokumente").font(type_::TITLE).color(t.knob))
+                .child(
+                    text("Dokumente")
+                        .font(type_::TITLE)
+                        .color(if docs_primary { t.knob } else { t.text }),
+                )
                 .child(
                     text("PDF, Scans, Office")
                         .font(type_::BODY)
-                        .color(t.knob.alpha(0.86)),
+                        .color(if docs_primary {
+                            t.knob.alpha(0.86)
+                        } else {
+                            t.text_secondary
+                        }),
                 ),
         );
 
@@ -470,7 +480,7 @@ fn intake_buttons(t: tok::Theme, accent: Color) -> El {
         .focusable(true)
         .grow(1.0)
         .min_w(0.0)
-        .min_h(56.0)
+        .min_h(54.0)
         .px(14.0)
         .py(10.0)
         .center()
@@ -482,7 +492,7 @@ fn intake_buttons(t: tok::Theme, accent: Color) -> El {
         .press(t.press)
         .motion(motion::SNAPPY)
         .on_press(|_: &mut State, tx: &mut Tx| pick_photos(tx))
-        .child(icons::image(20.0, accent))
+        .child(icons::image(19.0, accent))
         .child(
             col()
                 .gap(2.0)
@@ -494,11 +504,54 @@ fn intake_buttons(t: tok::Theme, accent: Color) -> El {
                 ),
         );
 
-    row()
+    let secondary_row = row()
         .w_full()
         .gap(10.0)
         .child(pick_docs_btn)
-        .child(pick_photos_btn)
+        .child(pick_photos_btn);
+
+    if !include_camera {
+        return secondary_row;
+    }
+
+    let camera_btn = row()
+        .key("pick-camera-btn")
+        .role("button")
+        .label("Kamera-Scan starten (ohne Speichern)")
+        .focusable(true)
+        .w_full()
+        .min_h(58.0)
+        .px(16.0)
+        .py(11.0)
+        .center_y()
+        .gap(12.0)
+        .radius(12.0)
+        .fill(accent)
+        .hover(accent.alpha(0.9))
+        .press(t.press)
+        .motion(motion::SNAPPY)
+        .on_press(|s: &mut State, tx: &mut Tx| s.start_camera_capture(tx))
+        .child(icons::camera(22.0, t.knob))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Kamera-Scan (mehrere Seiten)")
+                        .font(type_::TITLE)
+                        .color(t.knob)
+                        .wrap(),
+                )
+                .child(
+                    text("Direkt aufnehmen · nicht in Galerie speichern")
+                        .font(type_::BODY)
+                        .color(t.knob.alpha(0.88))
+                        .wrap(),
+                ),
+        );
+
+    col().w_full().gap(10.0).child(camera_btn).child(secondary_row)
 }
 
 fn drop_zone(s: &State, t: tok::Theme, accent: Color) -> El {
@@ -2218,7 +2271,7 @@ fn desktop_layout(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) 
                 .child(
                     section_card(t, "intake-card", "DOKUMENTE HINZUFÜGEN")
                         .child(drop_zone(s, t, accent))
-                        .child(intake_buttons(t, accent)),
+                        .child(intake_buttons(t, accent, false)),
                 )
                 .child(queue_card(s, t, accent, k, true))
                 .child(send_action_row(s, t, accent));
@@ -2416,7 +2469,7 @@ fn mobile_layout(
             c = c
                 .child(
                     section_card(t, "intake-card", "DOKUMENTE HINZUFÜGEN")
-                        .child(intake_buttons(t, accent)),
+                        .child(intake_buttons(t, accent, true)),
                 )
                 .child(queue_card(s, t, accent, k, false))
                 .child(metadata_card(s, t, accent, k, false))

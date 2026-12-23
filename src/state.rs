@@ -34,6 +34,10 @@ pub const ACCENT_LABELS: [&str; 6] = [
 pub const DOC_SORT_LABELS: [&str; 3] = ["Neueste", "Datum", "Titel"];
 pub const DOC_SORT_KEYS: [&str; 3] = ["-added", "-created", "title"];
 
+pub const CAMERA_CAPTURE_URL: &str = "https://paperless-camera.local/capture";
+pub const CAMERA_CLEANUP_URL: &str = "https://paperless-camera.local/cleanup";
+pub const CAMERA_EPHEMERAL_SUBJECT: &str = "__paperless_camera_ephemeral__";
+
 #[derive(Clone, Copy, Debug)]
 pub struct UploadPreset {
     pub label: &'static str,
@@ -1089,8 +1093,33 @@ impl State {
         self.enqueue_handles(handles);
     }
 
-    pub fn handle_shared_content(&mut self, shared: &SharedContent) {
+    pub fn start_camera_capture(&mut self, tx: &mut Tx) {
+        if cfg!(target_os = "android") {
+            match tx.open_url(CAMERA_CAPTURE_URL) {
+                Ok(()) => {
+                    self.status_message =
+                        "Kamera geöffnet – Fotos werden nicht in der Galerie gespeichert."
+                            .to_string();
+                }
+                Err(err) => {
+                    self.status_message = format!("Kamera konnte nicht gestartet werden: {err}");
+                }
+            }
+        } else {
+            self.status_message =
+                "Direkte Mehrfach-Kamera ist auf Android verfügbar (Desktop: Drag & Drop oder Dateien wählen)."
+                    .to_string();
+        }
+    }
+
+    pub fn handle_shared_content(&mut self, shared: &SharedContent, tx: &mut Tx) {
         self.tab = ActiveTab::Send;
+
+        if shared.subject.as_deref() == Some(CAMERA_EPHEMERAL_SUBJECT) {
+            self.ingest_ephemeral_camera_files(shared.files.clone(), tx);
+            return;
+        }
+
         if let Some(subj) = shared.subject.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && self.doc_title.text.trim().is_empty()
         {
@@ -1118,6 +1147,72 @@ impl State {
             self.enqueue_handles(vec![handle]);
             self.status_message = "Geteilter Text als Notiz bereit zum Senden.".to_string();
         }
+    }
+
+    fn ingest_ephemeral_camera_files(&mut self, files: Vec<FileHandle>, tx: &mut Tx) {
+        if files.is_empty() {
+            let _ = tx.open_url(CAMERA_CLEANUP_URL);
+            return;
+        }
+
+        let Some(handle) = self.app_handle.clone() else {
+            let mut in_mem = Vec::with_capacity(files.len());
+            for (idx, file) in files.into_iter().enumerate() {
+                if let Ok(bytes) = file.read_bytes()
+                    && !bytes.is_empty()
+                {
+                    let name = clean_camera_filename(file.name(), idx + 1);
+                    in_mem.push(FileHandle::from_bytes(name, bytes).with_mime("image/jpeg"));
+                }
+            }
+            let count = in_mem.len();
+            self.enqueue_handles(in_mem);
+            self.status_message = format!(
+                "{count} Kamera-Seite(n) nur im Arbeitsspeicher bereit (nicht auf dem Handy gespeichert)."
+            );
+            let _ = tx.open_url(CAMERA_CLEANUP_URL);
+            return;
+        };
+
+        self.status_message =
+            format!("Lese {} Kamera-Seite(n) in den Arbeitsspeicher…", files.len());
+
+        let _ = rune::task::spawn("paperless-camera-ingest", move || {
+            let mut in_mem = Vec::with_capacity(files.len());
+            let mut failed = 0usize;
+            for (idx, file) in files.into_iter().enumerate() {
+                match file.read_bytes() {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        let name = clean_camera_filename(file.name(), idx + 1);
+                        in_mem.push(FileHandle::from_bytes(name, bytes).with_mime("image/jpeg"));
+                    }
+                    _ => failed += 1,
+                }
+            }
+
+            handle.update(move |s: &mut State, tx: &mut Tx| {
+                // Immediately wipe temporary Android cache files now that bytes live only in RAM.
+                let _ = tx.open_url(CAMERA_CLEANUP_URL);
+
+                let count = in_mem.len();
+                if count > 0 {
+                    s.enqueue_handles(in_mem);
+                    s.status_message = if failed == 0 {
+                        if count == 1 {
+                            "1 Kamera-Seite im Arbeitsspeicher bereit (nicht auf dem Handy gespeichert).".to_string()
+                        } else {
+                            format!("{count} Kamera-Seiten im Arbeitsspeicher bereit (nicht auf dem Handy gespeichert).")
+                        }
+                    } else {
+                        format!(
+                            "{count} Kamera-Seite(n) übernommen, {failed} konnten nicht gelesen werden."
+                        )
+                    };
+                } else {
+                    s.status_message = "Kamera-Aufnahmen konnten nicht gelesen werden.".to_string();
+                }
+            });
+        });
     }
 
     pub fn toggle_upload_preset(&mut self, idx: usize) {
@@ -1395,6 +1490,19 @@ fn non_empty(s: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+fn clean_camera_filename(raw: &str, page: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "file" {
+        format!("Kamera-Scan_Seite_{page}.jpg")
+    } else if trimmed.to_ascii_lowercase().ends_with(".jpg")
+        || trimmed.to_ascii_lowercase().ends_with(".jpeg")
+    {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.jpg")
     }
 }
 

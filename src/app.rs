@@ -208,10 +208,15 @@ fn populate_demo_chat(s: &mut State) {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.lightbox.is_some() {
+    if let Some(lb) = &s.lightbox {
+        let zoomed = lb.is_zoomed();
         match ev.key {
             Key::Escape => {
-                s.close_lightbox();
+                if zoomed {
+                    s.reset_lightbox_zoom();
+                } else {
+                    s.close_lightbox();
+                }
                 return true;
             }
             Key::Command('+') | Key::Command('=') => {
@@ -708,6 +713,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
 
         assert!(rt.state.lightbox.is_some());
         assert!(rt.find("image-lightbox").is_some());
@@ -716,12 +722,107 @@ mod tests {
         rt.pointer_down(zx, zy);
         rt.pointer_up(zx, zy);
         rt.frame(1.0 / 60.0);
-        assert!(rt.state.lightbox.as_ref().unwrap().zoom > 1.4);
+        assert!(rt.state.lightbox.as_ref().unwrap().zoom > 1.35);
 
         let (cx, cy) = rt.find("lightbox-close-btn").unwrap();
         rt.pointer_down(cx, cy);
         rt.pointer_up(cx, cy);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.lightbox.is_none());
+    }
+
+    #[test]
+    fn mobile_lightbox_supports_touch_pinch_pan_and_double_tap() {
+        use rune::{TouchPhase, WheelEvent};
+
+        let mut initial = State::default();
+        populate_demo_documents(&mut initial, true);
+        initial.open_document_lightbox(128);
+        let mut rt = Runtime::new(initial, view::view, (390.0, 844.0), Env::new(true, 3.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let (cx, cy) = rt.find("lightbox-stage").unwrap();
+        assert_eq!(rt.state.lightbox.as_ref().unwrap().zoom, 1.0);
+
+        // 1. Two-finger pinch spread zooms in smoothly around midpoint.
+        rt.touch(1, TouchPhase::Started, cx - 35.0, cy, 0.10);
+        rt.touch(2, TouchPhase::Started, cx + 35.0, cy, 0.10);
+        rt.frame(1.0 / 60.0);
+        rt.touch(1, TouchPhase::Moved, cx - 95.0, cy, 0.14);
+        rt.touch(2, TouchPhase::Moved, cx + 95.0, cy, 0.14);
+        rt.frame(1.0 / 60.0);
+        rt.touch(1, TouchPhase::Ended, cx - 95.0, cy, 0.18);
+        rt.touch(2, TouchPhase::Ended, cx + 95.0, cy, 0.18);
+        rt.frame(1.0 / 60.0);
+
+        let zoomed = rt.state.lightbox.as_ref().unwrap().zoom;
+        assert!(zoomed > 1.8, "pinch spread must zoom in smoothly, got {zoomed}");
+
+        // 2. Single tap while zoomed does NOT accidentally reset zoom.
+        rt.touch(3, TouchPhase::Started, cx, cy, 0.40);
+        rt.frame(1.0 / 60.0);
+        rt.touch(3, TouchPhase::Ended, cx, cy, 0.44);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            (rt.state.lightbox.as_ref().unwrap().zoom - zoomed).abs() < 0.01,
+            "single tap must not reset zoom"
+        );
+
+        // 3. One-finger 2D drag pans in BOTH X and Y.
+        let pan_before = rt.state.lightbox.as_ref().unwrap().pan;
+        rt.touch(4, TouchPhase::Started, cx, cy, 0.90);
+        rt.frame(1.0 / 60.0);
+        rt.touch(4, TouchPhase::Moved, cx + 50.0, cy - 40.0, 0.94);
+        rt.frame(1.0 / 60.0);
+        rt.touch(4, TouchPhase::Ended, cx + 50.0, cy - 40.0, 0.98);
+        rt.frame(1.0 / 60.0);
+
+        let pan_after = rt.state.lightbox.as_ref().unwrap().pan;
+        assert!(
+            pan_after[0] > pan_before[0] + 10.0,
+            "horizontal 1-finger pan must work: {pan_before:?} -> {pan_after:?}"
+        );
+        assert!(
+            pan_after[1] < pan_before[1] - 10.0,
+            "vertical 1-finger pan must work: {pan_before:?} -> {pan_after:?}"
+        );
+
+        // 4. Double-tap resets zoom to 100%, and another double-tap zooms to 250%.
+        rt.touch(5, TouchPhase::Started, cx, cy, 1.50);
+        rt.frame(0.02);
+        rt.touch(5, TouchPhase::Ended, cx, cy, 1.52);
+        rt.frame(0.02);
+        rt.touch(6, TouchPhase::Started, cx + 10.0, cy + 8.0, 1.60);
+        rt.frame(0.02);
+        rt.touch(6, TouchPhase::Ended, cx + 10.0, cy + 8.0, 1.62);
+        rt.frame(0.02);
+
+        let after_reset = rt.state.lightbox.as_ref().unwrap();
+        assert_eq!(after_reset.zoom, 1.0);
+        assert_eq!(after_reset.pan, [0.0, 0.0]);
+
+        rt.frame(0.5);
+        rt.touch(7, TouchPhase::Started, cx - 20.0, cy - 20.0, 2.20);
+        rt.frame(0.02);
+        rt.touch(7, TouchPhase::Ended, cx - 20.0, cy - 20.0, 2.22);
+        rt.frame(0.02);
+        rt.touch(8, TouchPhase::Started, cx - 15.0, cy - 18.0, 2.30);
+        rt.frame(0.02);
+        rt.touch(8, TouchPhase::Ended, cx - 15.0, cy - 18.0, 2.32);
+        rt.frame(0.02);
+
+        assert!(
+            (rt.state.lightbox.as_ref().unwrap().zoom - crate::state::LIGHTBOX_DOUBLE_TAP_ZOOM).abs()
+                < 0.05,
+            "second double-tap should zoom to 2.5x, got {}",
+            rt.state.lightbox.as_ref().unwrap().zoom
+        );
+
+        // 5. Desktop wheel zooms smoothly too.
+        let z_before_wheel = rt.state.lightbox.as_ref().unwrap().zoom;
+        rt.wheel_event(WheelEvent::new(0.0, 25.0).at(cx, cy));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.lightbox.as_ref().unwrap().zoom > z_before_wheel);
     }
 }

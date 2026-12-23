@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rune::credentials::Credentials;
 use rune::prefs::Prefs;
 use rune::{
-    AppHandle, ColorScheme, FileDialogOptions, FileHandle, Image, ImageCache, SharedContent,
-    TextEdit, Tx, Waker, WindowPlacement,
+    AppHandle, ColorScheme, Drag, FileDialogOptions, FileHandle, Image, ImageCache, Live,
+    MagnifyEvent, Phase, SharedContent, TextEdit, Tx, Waker, WheelEvent, WindowPlacement,
 };
 #[cfg(target_os = "android")]
 use rune::Share;
@@ -236,14 +236,153 @@ pub fn format_bytes(bytes: Option<u64>) -> String {
     }
 }
 
-#[derive(Clone)]
+pub const LIGHTBOX_MIN_ZOOM: f32 = 1.0;
+pub const LIGHTBOX_MAX_ZOOM: f32 = 5.0;
+pub const LIGHTBOX_STEP_FACTOR: f32 = 1.4;
+pub const LIGHTBOX_DOUBLE_TAP_ZOOM: f32 = 2.5;
+const LIGHTBOX_DOUBLE_TAP_WINDOW_SECS: f64 = 0.35;
+const LIGHTBOX_DOUBLE_TAP_SLOP: f32 = 40.0;
+
 pub struct ImageLightbox {
     pub title: String,
     pub subtitle: Option<String>,
     pub image: Image,
     pub zoom: f32,
+    pub pan: [f32; 2],
+    pub pan_live: Live<[f32; 2]>,
+    pub stage_size: [f32; 2],
+    pub drag_origin: Option<[f32; 2]>,
+    pub drag_last: Option<[f32; 2]>,
+    pub drag_moved: bool,
+    pub last_tap: Option<(f64, [f32; 2])>,
     pub loading_full: bool,
     pub doc_id: Option<u64>,
+}
+
+impl ImageLightbox {
+    pub fn new(
+        title: String,
+        subtitle: Option<String>,
+        image: Image,
+        loading_full: bool,
+        doc_id: Option<u64>,
+    ) -> Self {
+        Self {
+            title,
+            subtitle,
+            image,
+            zoom: LIGHTBOX_MIN_ZOOM,
+            pan: [0.0, 0.0],
+            pan_live: Live::new([0.0, 0.0]),
+            stage_size: [0.0, 0.0],
+            drag_origin: None,
+            drag_last: None,
+            drag_moved: false,
+            last_tap: None,
+            loading_full,
+            doc_id,
+        }
+    }
+
+    pub fn effective_stage_size(&self, fallback: [f32; 2]) -> [f32; 2] {
+        if self.stage_size[0] > 1.0 && self.stage_size[1] > 1.0 {
+            self.stage_size
+        } else {
+            [fallback[0].max(1.0), fallback[1].max(1.0)]
+        }
+    }
+
+    pub fn fitted_size_for(&self, stage: [f32; 2]) -> [f32; 2] {
+        let avail_w = (stage[0] - 24.0).max(1.0);
+        let avail_h = (stage[1] - 24.0).max(1.0);
+        let natural = self
+            .image
+            .intrinsic_size()
+            .or_else(|| self.image.size().map(|[w, h]| [w as f32, h as f32]));
+        if let Some([nw, nh]) = natural
+            && nw.is_finite()
+            && nh.is_finite()
+            && nw > 0.0
+            && nh > 0.0
+        {
+            let k = (avail_w / nw).min(avail_h / nh);
+            [nw * k, nh * k]
+        } else {
+            [avail_w, avail_h]
+        }
+    }
+
+    pub fn clamp_pan_for(&self, stage: [f32; 2], zoom: f32, pan: [f32; 2]) -> [f32; 2] {
+        let [fw, fh] = self.fitted_size_for(stage);
+        let max_x = ((fw * zoom - stage[0]) * 0.5).max(0.0);
+        let max_y = ((fh * zoom - stage[1]) * 0.5).max(0.0);
+        [
+            if pan[0].is_finite() {
+                pan[0].clamp(-max_x, max_x)
+            } else {
+                0.0
+            },
+            if pan[1].is_finite() {
+                pan[1].clamp(-max_y, max_y)
+            } else {
+                0.0
+            },
+        ]
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        self.zoom > 1.01
+    }
+
+    pub fn zoom_at(&mut self, next_zoom: f32, local_anchor: [f32; 2]) {
+        if !next_zoom.is_finite() {
+            return;
+        }
+        let stage = self.effective_stage_size([380.0, 620.0]);
+        let cur = self.zoom.clamp(LIGHTBOX_MIN_ZOOM, LIGHTBOX_MAX_ZOOM);
+        let mut next = next_zoom.clamp(LIGHTBOX_MIN_ZOOM, LIGHTBOX_MAX_ZOOM);
+        if next <= 1.005 {
+            next = LIGHTBOX_MIN_ZOOM;
+        }
+        if next <= LIGHTBOX_MIN_ZOOM {
+            self.reset_zoom();
+            return;
+        }
+        let ratio = next / cur;
+        let ax = if local_anchor[0].is_finite() {
+            local_anchor[0] - stage[0] * 0.5
+        } else {
+            0.0
+        };
+        let ay = if local_anchor[1].is_finite() {
+            local_anchor[1] - stage[1] * 0.5
+        } else {
+            0.0
+        };
+        let raw = [
+            ax - (ax - self.pan[0]) * ratio,
+            ay - (ay - self.pan[1]) * ratio,
+        ];
+        self.zoom = next;
+        self.pan = self.clamp_pan_for(stage, next, raw);
+        self.pan_live.set(self.pan);
+    }
+
+    pub fn pan_by(&mut self, delta: [f32; 2]) {
+        if !delta[0].is_finite() || !delta[1].is_finite() {
+            return;
+        }
+        let stage = self.effective_stage_size([380.0, 620.0]);
+        let raw = [self.pan[0] + delta[0], self.pan[1] + delta[1]];
+        self.pan = self.clamp_pan_for(stage, self.zoom, raw);
+        self.pan_live.set(self.pan);
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.zoom = LIGHTBOX_MIN_ZOOM;
+        self.pan = [0.0, 0.0];
+        self.pan_live.set([0.0, 0.0]);
+    }
 }
 
 pub struct State {
@@ -1402,14 +1541,13 @@ impl State {
             })
             .unwrap_or_else(|| (format!("Dokument #{doc_id}"), false, None));
 
-        self.lightbox = Some(ImageLightbox {
+        self.lightbox = Some(ImageLightbox::new(
             title,
             subtitle,
-            image: thumb,
-            zoom: 1.0,
-            loading_full: is_image_doc && self.app_handle.is_some(),
-            doc_id: Some(doc_id),
-        });
+            thumb,
+            is_image_doc && self.app_handle.is_some(),
+            Some(doc_id),
+        ));
 
         // For raster image documents, seamlessly upgrade thumbnail to full-resolution original.
         if is_image_doc
@@ -1463,35 +1601,193 @@ impl State {
             return;
         };
 
-        self.lightbox = Some(ImageLightbox {
-            title: doc.name,
-            subtitle: Some(format_bytes(doc.size_bytes)),
-            image: img,
-            zoom: 1.0,
-            loading_full: false,
-            doc_id: None,
-        });
+        self.lightbox = Some(ImageLightbox::new(
+            doc.name,
+            Some(format_bytes(doc.size_bytes)),
+            img,
+            false,
+            None,
+        ));
     }
 
     pub fn close_lightbox(&mut self) {
         self.lightbox = None;
     }
 
+    pub fn observe_lightbox_stage(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        let Some(lb) = self.lightbox.as_mut() else {
+            tx.live_only();
+            return;
+        };
+        let next = [rect[2], rect[3]];
+        if !next[0].is_finite() || !next[1].is_finite() || next[0] <= 1.0 || next[1] <= 1.0 {
+            tx.live_only();
+            return;
+        }
+        if (lb.stage_size[0] - next[0]).abs() <= 0.5 && (lb.stage_size[1] - next[1]).abs() <= 0.5 {
+            tx.live_only();
+            return;
+        }
+        lb.stage_size = next;
+        lb.pan = lb.clamp_pan_for(next, lb.zoom, lb.pan);
+        lb.pan_live.set(lb.pan);
+    }
+
     pub fn zoom_lightbox_in(&mut self) {
         if let Some(lb) = self.lightbox.as_mut() {
-            lb.zoom = (lb.zoom + 0.5).min(3.0);
+            let stage = lb.effective_stage_size([380.0, 620.0]);
+            lb.zoom_at(lb.zoom * LIGHTBOX_STEP_FACTOR, [stage[0] * 0.5, stage[1] * 0.5]);
         }
     }
 
     pub fn zoom_lightbox_out(&mut self) {
         if let Some(lb) = self.lightbox.as_mut() {
-            lb.zoom = (lb.zoom - 0.5).max(1.0);
+            let stage = lb.effective_stage_size([380.0, 620.0]);
+            let next = lb.zoom / LIGHTBOX_STEP_FACTOR;
+            if next <= 1.05 {
+                lb.reset_zoom();
+            } else {
+                lb.zoom_at(next, [stage[0] * 0.5, stage[1] * 0.5]);
+            }
         }
     }
 
     pub fn reset_lightbox_zoom(&mut self) {
         if let Some(lb) = self.lightbox.as_mut() {
-            lb.zoom = 1.0;
+            lb.reset_zoom();
+        }
+    }
+
+    pub fn handle_lightbox_magnify(&mut self, ev: MagnifyEvent, tx: &mut Tx) -> bool {
+        let Some(lb) = self.lightbox.as_mut() else {
+            return false;
+        };
+        lb.last_tap = None;
+        if !ev.delta.is_finite() || !ev.x.is_finite() || !ev.y.is_finite() || ev.delta == 0.0 {
+            tx.live_only();
+            return true;
+        }
+        let factor = if ev.wheel {
+            (ev.delta * 2.0).clamp(-0.35, 0.35).exp()
+        } else {
+            (1.0 + ev.delta).clamp(0.5, 2.0)
+        };
+        let prev_zoom = lb.zoom;
+        let prev_pan = lb.pan;
+        lb.zoom_at(lb.zoom * factor, [ev.x, ev.y]);
+        if (lb.zoom - prev_zoom).abs() < 1e-5 && lb.pan == prev_pan {
+            tx.live_only();
+        } else {
+            tx.instant();
+        }
+        true
+    }
+
+    pub fn handle_lightbox_wheel(&mut self, ev: WheelEvent, tx: &mut Tx) -> bool {
+        let Some(lb) = self.lightbox.as_mut() else {
+            return false;
+        };
+        lb.last_tap = None;
+        if ev.touch {
+            if ev.dx.is_finite()
+                && ev.dy.is_finite()
+                && (ev.dx != 0.0 || ev.dy != 0.0)
+                && lb.is_zoomed()
+            {
+                lb.pan_by([ev.dx, ev.dy]);
+            }
+            tx.live_only();
+            return true;
+        }
+        let zoom_gesture = ((ev.mods.ctrl || ev.mods.cmd) && !ev.mods.alt) || !ev.precise;
+        if zoom_gesture {
+            if !ev.dy.is_finite() || !ev.x.is_finite() || !ev.y.is_finite() || ev.dy == 0.0 {
+                tx.live_only();
+                return true;
+            }
+            let factor = (ev.dy.clamp(-30.0, 30.0) / 100.0).exp();
+            lb.zoom_at(lb.zoom * factor, [ev.x, ev.y]);
+            tx.instant();
+        } else if lb.is_zoomed() && ev.dx.is_finite() && ev.dy.is_finite() {
+            lb.pan_by([ev.dx, ev.dy]);
+            tx.live_only();
+        } else {
+            tx.live_only();
+        }
+        true
+    }
+
+    pub fn handle_lightbox_drag(&mut self, d: &mut Drag, tx: &mut Tx) {
+        let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        let at = [d.x, d.y];
+        match d.phase {
+            Phase::Down => {
+                if at[0].is_finite() && at[1].is_finite() {
+                    lb.drag_origin = Some(at);
+                    lb.drag_last = Some(at);
+                    lb.drag_moved = false;
+                }
+                tx.live_only();
+            }
+            Phase::Move => {
+                if !at[0].is_finite() || !at[1].is_finite() {
+                    tx.live_only();
+                    return;
+                }
+                if let Some(origin) = lb.drag_origin
+                    && (at[0] - origin[0]).hypot(at[1] - origin[1]) > 6.0
+                {
+                    lb.drag_moved = true;
+                    lb.last_tap = None;
+                }
+                if let Some(last) = lb.drag_last {
+                    let dx = at[0] - last[0];
+                    let dy = at[1] - last[1];
+                    lb.drag_last = Some(at);
+                    if lb.is_zoomed() && (dx != 0.0 || dy != 0.0) {
+                        lb.pan_by([dx, dy]);
+                    }
+                } else {
+                    lb.drag_last = Some(at);
+                }
+                tx.live_only();
+            }
+            Phase::Up => {
+                let moved = lb.drag_moved;
+                lb.drag_origin = None;
+                lb.drag_last = None;
+                lb.drag_moved = false;
+                if d.cancelled() || moved || !at[0].is_finite() || !at[1].is_finite() {
+                    lb.last_tap = None;
+                    tx.live_only();
+                    return;
+                }
+                let now = if d.time.is_finite() && d.time > 0.0 {
+                    d.time
+                } else {
+                    tx.clock()
+                };
+                let is_double_tap = lb.last_tap.is_some_and(|(prev_t, prev_pos)| {
+                    let dt = now - prev_t;
+                    (0.0..=LIGHTBOX_DOUBLE_TAP_WINDOW_SECS).contains(&dt)
+                        && (at[0] - prev_pos[0]).hypot(at[1] - prev_pos[1])
+                            <= LIGHTBOX_DOUBLE_TAP_SLOP
+                });
+                if is_double_tap {
+                    lb.last_tap = None;
+                    if lb.zoom > 1.05 {
+                        lb.reset_zoom();
+                    } else {
+                        lb.zoom_at(LIGHTBOX_DOUBLE_TAP_ZOOM, at);
+                    }
+                    tx.instant();
+                } else {
+                    lb.last_tap = Some((now, at));
+                    tx.live_only();
+                }
+            }
         }
     }
 

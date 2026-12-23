@@ -6,8 +6,8 @@
 
 use rune::tok::{self, TextStyle, motion, type_};
 use rune::{
-    Color, ColorScheme, Cx, El, FileDialogOptions, PhotoFilter, PhotoPickerOptions, ScrollSpec,
-    SurfaceFit, Tx, col, el, row, text,
+    Color, ColorScheme, Cursor, Cx, El, FileDialogOptions, PhotoFilter, PhotoPickerOptions,
+    ScrollSpec, SurfaceFit, Tx, col, el, row, text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Field, Kit, PaletteSeed,
@@ -18,8 +18,9 @@ use crate::api::{ChatRole, DocumentItem};
 use crate::icons;
 use crate::state::{
     ACCENT_LABELS, ARCHIVE_CHAT_PROMPTS, ActiveTab, ChatMessage, ChatScope, ConnectionBanner,
-    DOC_CHAT_PROMPTS, DOC_SORT_LABELS, ImageLightbox, QueueStatus, QueuedDocument, State,
-    UPLOAD_PRESETS, appearance_from_index, appearance_to_index, format_bytes,
+    DOC_CHAT_PROMPTS, DOC_SORT_LABELS, ImageLightbox, LIGHTBOX_MAX_ZOOM, QueueStatus,
+    QueuedDocument, State, UPLOAD_PRESETS, appearance_from_index, appearance_to_index,
+    format_bytes,
 };
 
 const DESKTOP_BREAKPOINT: f32 = 760.0;
@@ -3098,6 +3099,7 @@ fn image_lightbox_overlay(
     accent: Color,
     win_size: (f32, f32),
     safe_area: [f32; 4],
+    is_desktop: bool,
 ) -> El {
     let [top_inset, right_inset, bottom_inset, left_inset] = safe_area;
     let white = Color::srgba_u8(248, 250, 252, 255);
@@ -3109,7 +3111,9 @@ fn image_lightbox_overlay(
 
     let zoom_pct = format!("{}%", (lb.zoom * 100.0).round() as u32);
     let can_zoom_out = lb.zoom > 1.01;
-    let can_zoom_in = lb.zoom < 2.99;
+    let can_zoom_in = lb.zoom < LIGHTBOX_MAX_ZOOM - 0.01;
+    let btn_h = if is_desktop { 34.0 } else { 40.0 };
+    let btn_px = if is_desktop { 10.0 } else { 12.0 };
 
     let lb_btn = |key: &'static str,
                   label: &'static str,
@@ -3122,11 +3126,11 @@ fn image_lightbox_overlay(
             .role("button")
             .label(label)
             .focusable(!disabled)
-            .h(34.0)
-            .px(10.0)
+            .h(btn_h)
+            .px(btn_px)
             .center()
             .gap(6.0)
-            .radius(9.0)
+            .radius(10.0)
             .fill(ctrl_bg)
             .border(1.0, bar_border)
             .child(icon);
@@ -3188,10 +3192,10 @@ fn image_lightbox_overlay(
                         .role("button")
                         .label("Zoom zurücksetzen")
                         .focusable(true)
-                        .h(34.0)
-                        .px(10.0)
+                        .h(btn_h)
+                        .px(btn_px)
                         .center()
-                        .radius(9.0)
+                        .radius(10.0)
                         .fill(ctrl_bg)
                         .border(1.0, bar_border)
                         .hover(ctrl_hover)
@@ -3218,55 +3222,53 @@ fn image_lightbox_overlay(
         );
 
     let (win_w, win_h) = win_size;
-    let stage_w = (win_w - left_inset - right_inset - 32.0).max(240.0);
-    let stage_h = (win_h - top_inset - bottom_inset - 150.0).max(240.0);
+    let fallback_stage = [
+        (win_w - left_inset - right_inset).max(240.0),
+        (win_h - top_inset - bottom_inset - 128.0).max(240.0),
+    ];
+    let stage_size = lb.effective_stage_size(fallback_stage);
+    let [fit_w, fit_h] = lb.fitted_size_for(stage_size);
+    let draw_w = fit_w * lb.zoom;
+    let draw_h = fit_h * lb.zoom;
+    let draw_x = (stage_size[0] - draw_w) * 0.5;
+    let draw_y = (stage_size[1] - draw_h) * 0.5;
+    let img_radius = if lb.is_zoomed() { 4.0 } else { 10.0 };
 
-    let stage = if lb.zoom <= 1.01 {
-        col()
-            .key("lightbox-stage")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .px(16.0)
-            .py(12.0)
-            .center()
-            .child(
-                el()
-                    .key("lightbox-image")
-                    .role("button")
-                    .label("Bild vergrößern")
-                    .focusable(true)
-                    .w_full()
-                    .h_full()
-                    .radius(10.0)
-                    .clip_rounded(10.0)
-                    .pixels_fit(lb.image.pixels(), SurfaceFit::Fit)
-                    .on_press(|s: &mut State| s.zoom_lightbox_in()),
-            )
+    let mut stage = el()
+        .key("lightbox-stage")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .on_layout_tx(State::observe_lightbox_stage)
+        .on_drag(State::handle_lightbox_drag)
+        .touch_drags_at_once()
+        .on_magnify(State::handle_lightbox_magnify)
+        .on_wheel(State::handle_lightbox_wheel)
+        .child(
+            el()
+                .key("lightbox-image")
+                .absolute(draw_x, draw_y)
+                .size(draw_w, draw_h)
+                .live_offset(&lb.pan_live)
+                .instant_changes()
+                .radius(img_radius)
+                .clip_rounded(img_radius)
+                .pixels_fit(lb.image.pixels(), SurfaceFit::Fit),
+        );
+    if is_desktop && lb.is_zoomed() {
+        stage = stage.cursor(if lb.drag_last.is_some() {
+            Cursor::Grabbing
+        } else {
+            Cursor::Grab
+        });
+    }
+
+    let hint_text = if is_desktop {
+        "Mausrad / Pinch: Zoom · Ziehen: Bewegen · Doppelklick: 2,5× · Esc: Zurück"
     } else {
-        let zoomed_w = stage_w * lb.zoom;
-        let zoomed_h = stage_h * lb.zoom;
-        col()
-            .key("lightbox-stage")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .px(16.0)
-            .py(12.0)
-            .child(
-                el()
-                    .key("lightbox-image")
-                    .role("button")
-                    .label("Zoom zurücksetzen")
-                    .focusable(true)
-                    .size(zoomed_w, zoomed_h)
-                    .self_center()
-                    .radius(10.0)
-                    .clip_rounded(10.0)
-                    .pixels_fit(lb.image.pixels(), SurfaceFit::Fit)
-                    .on_press(State::reset_lightbox_zoom),
-            )
+        "2 Finger: Zoom · Ziehen: Bewegen · Doppeltipp: 2,5×"
     };
 
     let mut footer = row()
@@ -3281,7 +3283,7 @@ fn image_lightbox_overlay(
         .gap(10.0)
         .fill(bar_bg)
         .child(
-            text("Klick aufs Bild: Zoom · Esc oder ×: Schließen")
+            text(hint_text)
                 .font(TextStyle::new(11.5, 400.0))
                 .color(muted)
                 .wrap()
@@ -3296,7 +3298,7 @@ fn image_lightbox_overlay(
                 .role("button")
                 .label("Originaldatei öffnen")
                 .focusable(true)
-                .h(32.0)
+                .h(if is_desktop { 32.0 } else { 38.0 })
                 .px(12.0)
                 .center()
                 .gap(6.0)
@@ -3318,7 +3320,8 @@ fn image_lightbox_overlay(
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .fill(Color::srgba_u8(8, 10, 14, 236))
+        .fill(Color::srgba_u8(8, 10, 14, 240))
+        .on_wheel(|_: &mut State, _, _| true)
         .child(top_bar)
         .child(el().w_full().h(1.0).fill(bar_border))
         .child(stage)
@@ -3374,7 +3377,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     if let Some(lb) = &s.lightbox {
-        root = root.child(image_lightbox_overlay(lb, t, accent, win_size, safe_area));
+        root = root.child(image_lightbox_overlay(
+            lb, t, accent, win_size, safe_area, is_desktop,
+        ));
     }
     root
 }

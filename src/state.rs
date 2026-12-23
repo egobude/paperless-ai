@@ -17,8 +17,8 @@ use rune::Share;
 use rune_notify::Notification;
 
 use crate::api::{
-    self, DocumentDetail, DocumentItem, DocumentUpdate, MetadataCatalog, ServerConfig, UploadFile,
-    UploadItemResult, UploadOptions,
+    self, ChatRole, ChatStreamEvent, ChatTurn, DocumentDetail, DocumentItem, DocumentUpdate,
+    MetadataCatalog, RagSource, ServerConfig, UploadFile, UploadItemResult, UploadOptions,
 };
 
 pub const APP_ID: &str = "dev.rune.paperless_ai";
@@ -100,29 +100,65 @@ pub fn load_placement(prefs: &Prefs) -> Option<WindowPlacement> {
     })
 }
 
+pub const ARCHIVE_CHAT_PROMPTS: [&str; 3] = [
+    "Welche Rechnungen aus 2026 habe ich?",
+    "Fasse meine letzten Steuerbelege zusammen",
+    "Welche Verträge haben eine Kündigungsfrist?",
+];
+
+pub const DOC_CHAT_PROMPTS: [&str; 3] = [
+    "Fasse dieses Dokument kurz zusammen",
+    "Welche Beträge und Fristen stehen hier?",
+    "Wer ist der Absender und was ist zu tun?",
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ChatScope {
+    #[default]
+    Archive,
+    Document {
+        id: u64,
+        title: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatMessage {
+    pub id: u64,
+    pub role: ChatRole,
+    pub content: String,
+    pub sources: Vec<RagSource>,
+    pub model: Option<String>,
+    pub streaming: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ActiveTab {
     #[default]
     Send,
     Documents,
+    Chat,
     Settings,
 }
 
 impl ActiveTab {
-    pub const LABELS: [&'static str; 3] = ["Senden", "Dokumente", "Einstellungen"];
+    pub const LABELS: [&'static str; 4] = ["Senden", "Dokumente", "Chat", "Einstellungen"];
 
     pub fn as_index(self) -> usize {
         match self {
             Self::Send => 0,
             Self::Documents => 1,
-            Self::Settings => 2,
+            Self::Chat => 2,
+            Self::Settings => 3,
         }
     }
 
     pub fn from_index(idx: usize) -> Self {
         match idx {
             1 => Self::Documents,
-            2 => Self::Settings,
+            2 => Self::Chat,
+            3 => Self::Settings,
             _ => Self::Send,
         }
     }
@@ -261,6 +297,14 @@ pub struct State {
     pub thumb_in_flight: HashSet<u64>,
     pub thumb_failed: HashSet<u64>,
 
+    // AI Chat (RAG whole-archive & single-document)
+    pub chat_scope: ChatScope,
+    pub chat_input: TextEdit,
+    pub chat_messages: Vec<ChatMessage>,
+    pub next_chat_id: u64,
+    pub chat_streaming: bool,
+    pub chat_status: Option<String>,
+
     // Runtime handles
     pub prefs: Arc<Mutex<Prefs>>,
     pub app_handle: Option<AppHandle<State>>,
@@ -361,6 +405,12 @@ impl State {
             thumbnails: HashMap::new(),
             thumb_in_flight: HashSet::new(),
             thumb_failed: HashSet::new(),
+            chat_scope: ChatScope::Archive,
+            chat_input: TextEdit::new(""),
+            chat_messages: Vec::new(),
+            next_chat_id: 1,
+            chat_streaming: false,
+            chat_status: None,
             prefs,
             app_handle: None,
             use_system_credentials,
@@ -389,6 +439,215 @@ impl State {
         if self.is_configured() && (!self.docs_loaded_once || self.docs_dirty) && !self.docs_loading
         {
             self.load_documents(false);
+        }
+    }
+
+    pub fn open_chat_tab(&mut self) {
+        self.tab = ActiveTab::Chat;
+    }
+
+    pub fn start_chat_for_document(&mut self, id: u64, title: String) {
+        let next = ChatScope::Document { id, title };
+        if self.chat_scope != next {
+            self.chat_scope = next;
+            self.chat_messages.clear();
+            self.chat_status = None;
+        }
+        self.tab = ActiveTab::Chat;
+    }
+
+    pub fn switch_chat_to_archive(&mut self) {
+        if self.chat_streaming {
+            return;
+        }
+        if self.chat_scope != ChatScope::Archive {
+            self.chat_scope = ChatScope::Archive;
+            self.chat_messages.clear();
+            self.chat_status = None;
+        }
+    }
+
+    pub fn clear_chat(&mut self) {
+        if self.chat_streaming {
+            return;
+        }
+        self.chat_messages.clear();
+        self.chat_status = None;
+    }
+
+    pub fn send_chat_prompt(&mut self, prompt: &str) {
+        if self.chat_streaming {
+            return;
+        }
+        self.chat_input = TextEdit::new(prompt);
+        self.send_chat_message();
+    }
+
+    pub fn copy_chat_message(&mut self, msg_id: u64, tx: &mut Tx) {
+        if let Some(msg) = self.chat_messages.iter().find(|m| m.id == msg_id)
+            && !msg.content.trim().is_empty()
+        {
+            tx.copy(msg.content.clone());
+            self.chat_status = Some("Antwort in Zwischenablage kopiert.".to_string());
+        }
+    }
+
+    pub fn open_chat_source_document(&mut self, doc_id: u64) {
+        self.tab = ActiveTab::Documents;
+        if self.is_configured() && !self.docs_loaded_once && !self.docs_loading {
+            self.load_documents(false);
+        }
+        self.select_document(doc_id);
+    }
+
+    pub fn send_chat_message(&mut self) {
+        if self.chat_streaming {
+            return;
+        }
+        let prompt = self.chat_input.text.trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        let cfg = self.server_config();
+        if let Err(err) = cfg.normalized_base_url() {
+            self.chat_status = Some(err);
+            return;
+        }
+        if cfg.api_key.is_empty() {
+            self.chat_status = Some(
+                "Bitte zuerst den Paperless-AI API-Key in den Einstellungen hinterlegen."
+                    .to_string(),
+            );
+            return;
+        }
+
+        let history: Vec<ChatTurn> = self
+            .chat_messages
+            .iter()
+            .filter(|m| !m.streaming && m.error.is_none() && !m.content.trim().is_empty())
+            .map(|m| ChatTurn {
+                role: m.role,
+                content: m.content.clone(),
+            })
+            .collect();
+
+        let user_id = self.next_chat_id;
+        self.next_chat_id += 1;
+        self.chat_messages.push(ChatMessage {
+            id: user_id,
+            role: ChatRole::User,
+            content: prompt.clone(),
+            sources: Vec::new(),
+            model: None,
+            streaming: false,
+            error: None,
+        });
+
+        let assistant_id = self.next_chat_id;
+        self.next_chat_id += 1;
+        self.chat_messages.push(ChatMessage {
+            id: assistant_id,
+            role: ChatRole::Assistant,
+            content: String::new(),
+            sources: Vec::new(),
+            model: None,
+            streaming: true,
+            error: None,
+        });
+
+        self.chat_input = TextEdit::new("");
+        self.chat_status = Some("Suche relevante Dokumente & generiere Antwort…".to_string());
+
+        let scope = self.chat_scope.clone();
+        let Some(handle) = self.app_handle.clone() else {
+            if let Some(msg) = self.chat_messages.iter_mut().find(|m| m.id == assistant_id) {
+                msg.streaming = false;
+                msg.content = match &scope {
+                    ChatScope::Archive => format!("Antwort (Headless) auf: „{prompt}“"),
+                    ChatScope::Document { title, .. } => {
+                        format!("Dokument-Antwort (Headless) zu „{title}“.")
+                    }
+                };
+            }
+            self.chat_status = None;
+            return;
+        };
+
+        self.chat_streaming = true;
+
+        if let Err(err) = rune::task::spawn("paperless-chat", move || {
+            let stream_handle = handle.clone();
+            let mut on_event = move |ev: ChatStreamEvent| {
+                stream_handle.update(move |s: &mut State, _: &mut Tx| {
+                    let Some(msg) = s.chat_messages.iter_mut().find(|m| m.id == assistant_id) else {
+                        return;
+                    };
+                    match ev {
+                        ChatStreamEvent::Sources(sources) => {
+                            msg.sources = sources;
+                        }
+                        ChatStreamEvent::Status(status) => {
+                            s.chat_status = Some(status);
+                        }
+                        ChatStreamEvent::Delta(delta) => {
+                            msg.content.push_str(&delta);
+                            s.chat_status = Some("Antwortet…".to_string());
+                        }
+                        ChatStreamEvent::Done { model } => {
+                            msg.streaming = false;
+                            if model.is_some() {
+                                msg.model = model;
+                            }
+                            s.chat_streaming = false;
+                            s.chat_status = None;
+                        }
+                        ChatStreamEvent::Error(err) => {
+                            msg.streaming = false;
+                            msg.error = Some(err.clone());
+                            s.chat_streaming = false;
+                            s.chat_status = Some(err);
+                        }
+                    }
+                });
+            };
+
+            let res = match &scope {
+                ChatScope::Archive => api::stream_rag_chat(&cfg, &prompt, &history, &mut on_event),
+                ChatScope::Document { id, .. } => {
+                    api::stream_document_chat(&cfg, *id, &prompt, &history, &mut on_event)
+                }
+            };
+
+            if let Err(err) = res {
+                handle.update(move |s: &mut State, _: &mut Tx| {
+                    s.chat_streaming = false;
+                    s.chat_status = Some(err.clone());
+                    if let Some(msg) = s.chat_messages.iter_mut().find(|m| m.id == assistant_id) {
+                        msg.streaming = false;
+                        msg.error = Some(err);
+                    }
+                });
+            } else {
+                handle.update(move |s: &mut State, _: &mut Tx| {
+                    s.chat_streaming = false;
+                    if let Some(msg) = s.chat_messages.iter_mut().find(|m| m.id == assistant_id) {
+                        msg.streaming = false;
+                        if msg.content.trim().is_empty() && msg.error.is_none() {
+                            msg.content = "Keine Antwort vom KI-Modell erhalten.".to_string();
+                        }
+                    }
+                    if s.chat_status.as_deref() == Some("Antwortet…") {
+                        s.chat_status = None;
+                    }
+                });
+            }
+        }) {
+            self.chat_streaming = false;
+            self.chat_status = Some(format!("Chat-Task fehlgeschlagen: {err}"));
+            if let Some(msg) = self.chat_messages.iter_mut().find(|m| m.id == assistant_id) {
+                msg.streaming = false;
+                msg.error = Some(format!("Chat-Task fehlgeschlagen: {err}"));
+            }
         }
     }
 

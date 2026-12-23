@@ -8,6 +8,7 @@
 //! on Linux, Windows, macOS, and Android without native OpenSSL dependencies.
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::time::Duration;
 
 use rune_json::Value;
@@ -156,6 +157,47 @@ pub struct DocumentUpdate {
     pub correspondent: Option<String>,
     pub document_type: Option<String>,
     pub tags: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatRole {
+    User,
+    Assistant,
+}
+
+impl ChatRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatTurn {
+    pub role: ChatRole,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RagSource {
+    pub n: u64,
+    pub document_id: u64,
+    pub title: String,
+    pub correspondent: Option<String>,
+    pub created: Option<String>,
+    pub snippet: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatStreamEvent {
+    Sources(Vec<RagSource>),
+    Status(String),
+    Delta(String),
+    Done { model: Option<String> },
+    Error(String),
 }
 
 fn is_private_or_loopback(base_url: &str) -> bool {
@@ -904,6 +946,187 @@ fn parse_document_detail_value(parsed: &Value) -> Result<DocumentDetail, String>
     })
 }
 
+fn serialize_chat_history(history: &[ChatTurn]) -> String {
+    let items: Vec<String> = history
+        .iter()
+        .rev()
+        .take(24)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|turn| {
+            format!(
+                "{{\"role\":{},\"content\":{}}}",
+                json_string(turn.role.as_str()),
+                json_string(&turn.content)
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+fn parse_rag_source(v: &Value) -> Option<RagSource> {
+    let document_id = v
+        .get("documentId")
+        .or_else(|| v.get("doc_id"))
+        .and_then(Value::as_u64)?;
+    let n = v.get("n").and_then(Value::as_u64).unwrap_or(1);
+    let title = parse_str_opt(v, "title").unwrap_or_else(|| format!("Dokument #{document_id}"));
+    let correspondent = parse_str_opt(v, "correspondent");
+    let created = parse_str_opt(v, "created").or_else(|| parse_str_opt(v, "date"));
+    let snippet = parse_str_opt(v, "snippet").unwrap_or_default();
+    let url = parse_str_opt(v, "url").unwrap_or_else(|| format!("/documents/{document_id}"));
+    Some(RagSource {
+        n,
+        document_id,
+        title,
+        correspondent,
+        created,
+        snippet,
+        url,
+    })
+}
+
+pub fn parse_chat_sse_data(data: &str) -> Option<ChatStreamEvent> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "[DONE]" {
+        return Some(ChatStreamEvent::Done { model: None });
+    }
+    let val = rune_json::parse_owned(trimmed).ok()?;
+    match val.get("type").and_then(Value::as_str) {
+        Some("delta") => {
+            let text = val.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.is_empty() {
+                None
+            } else {
+                Some(ChatStreamEvent::Delta(text.to_string()))
+            }
+        }
+        Some("sources") => {
+            let sources = val
+                .get("sources")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(parse_rag_source).collect())
+                .unwrap_or_default();
+            Some(ChatStreamEvent::Sources(sources))
+        }
+        Some("status") => parse_str_opt(&val, "message").map(ChatStreamEvent::Status),
+        Some("done") => Some(ChatStreamEvent::Done {
+            model: parse_str_opt(&val, "model"),
+        }),
+        Some("error") => Some(ChatStreamEvent::Error(
+            parse_str_opt(&val, "message").unwrap_or_else(|| "Unbekannter KI-Fehler.".to_string()),
+        )),
+        _ => {
+            if let Some(content) = val.get("content").and_then(Value::as_str) {
+                Some(ChatStreamEvent::Delta(content.to_string()))
+            } else {
+                parse_str_opt(&val, "error").map(ChatStreamEvent::Error)
+            }
+        }
+    }
+}
+
+fn stream_chat_sse(
+    cfg: &ServerConfig,
+    endpoint_path: &str,
+    json_body: &str,
+    mut on_event: impl FnMut(ChatStreamEvent),
+) -> Result<(), String> {
+    let base = cfg.normalized_base_url()?;
+    let key = require_api_key(cfg)?;
+    let url = format!("{base}{endpoint_path}");
+
+    let agent = build_agent(&base, 180);
+    let mut res = agent
+        .post(&url)
+        .header("x-api-key", key)
+        .header("Accept", "text/event-stream, application/json")
+        .header("Content-Type", "application/json")
+        .send(json_body.as_bytes())
+        .map_err(|e| format!("Chat-Anfrage fehlgeschlagen: {e}"))?;
+
+    let status = res.status().as_u16();
+    if status == 401 || status == 403 {
+        return Err("Zugriff verweigert (HTTP 401/403). Bitte API-Key prüfen.".to_string());
+    }
+    if status == 409 {
+        let body = res.body_mut().read_to_string().unwrap_or_default();
+        let detail = parse_json_str(&body, "message")
+            .or_else(|| parse_json_str(&body, "error"))
+            .unwrap_or_else(|| "Der Dokumenten-Chat (RAG) ist in Paperless-AI deaktiviert.".into());
+        return Err(detail);
+    }
+    if !(200..300).contains(&status) {
+        let body = res.body_mut().read_to_string().unwrap_or_default();
+        let msg = parse_json_str(&body, "message")
+            .or_else(|| parse_json_str(&body, "error"))
+            .unwrap_or(body);
+        return Err(format!("Chat-Fehler (HTTP {status}): {msg}"));
+    }
+
+    let reader = BufReader::new(res.body_mut().as_reader());
+    let mut saw_done = false;
+    for line_res in reader.lines() {
+        let line = line_res.map_err(|e| format!("Stream unterbrochen: {e}"))?;
+        let trimmed = line.trim();
+        if let Some(data) = trimmed.strip_prefix("data:")
+            && let Some(ev) = parse_chat_sse_data(data)
+        {
+            match &ev {
+                ChatStreamEvent::Done { .. } => {
+                    saw_done = true;
+                    on_event(ev);
+                }
+                ChatStreamEvent::Error(msg) => {
+                    return Err(msg.clone());
+                }
+                _ => on_event(ev),
+            }
+        }
+    }
+
+    if !saw_done {
+        on_event(ChatStreamEvent::Done { model: None });
+    }
+    Ok(())
+}
+
+/// Streams a whole-archive RAG chat response (`POST /api/rag/chat`).
+pub fn stream_rag_chat(
+    cfg: &ServerConfig,
+    question: &str,
+    history: &[ChatTurn],
+    on_event: impl FnMut(ChatStreamEvent),
+) -> Result<(), String> {
+    let body = format!(
+        "{{\"question\":{},\"history\":{}}}",
+        json_string(question.trim()),
+        serialize_chat_history(history)
+    );
+    stream_chat_sse(cfg, "/api/rag/chat", &body, on_event)
+}
+
+/// Streams a single-document chat response (`POST /api/chat/document/:id`).
+pub fn stream_document_chat(
+    cfg: &ServerConfig,
+    document_id: u64,
+    message: &str,
+    history: &[ChatTurn],
+    on_event: impl FnMut(ChatStreamEvent),
+) -> Result<(), String> {
+    let body = format!(
+        "{{\"message\":{},\"history\":{}}}",
+        json_string(message.trim()),
+        serialize_chat_history(history)
+    );
+    let path = format!("/api/chat/document/{document_id}");
+    stream_chat_sse(cfg, &path, &body, on_event)
+}
+
 /// Builds a browser-openable URL for a document from its detail `url` field.
 pub fn document_web_url(cfg: &ServerConfig, detail_url: &str, id: u64) -> Result<String, String> {
     let trimmed = detail_url.trim();
@@ -1185,5 +1408,85 @@ mod tests {
 
         assert_eq!(updated.item.title, "Strom 2026 neu");
         assert_eq!(updated.item.tags, vec![7, 8]);
+    }
+
+    #[test]
+    fn stream_rag_and_document_chat_parse_sse_events_from_mock_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.ends_with(b"}") {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf).to_string();
+                assert!(req_str.to_ascii_lowercase().contains("x-api-key: key-99"));
+
+                let sse = if req_str.starts_with("POST /api/rag/chat ") {
+                    concat!(
+                        "data: {\"type\":\"sources\",\"sources\":[{\"n\":1,\"documentId\":128,\"title\":\"Stromrechnung 2026\",\"correspondent\":\"Stadtwerke\",\"created\":\"2026-03-14\",\"snippet\":\"Guthaben 42,80 EUR\",\"url\":\"/documents/128\"}]}\n\n",
+                        "data: {\"type\":\"delta\",\"text\":\"Du hast ein Guthaben \"}\n\n",
+                        "data: {\"type\":\"delta\",\"text\":\"von 42,80 EUR [1].\"}\n\n",
+                        "data: {\"type\":\"done\",\"model\":\"gpt-4o-mini\"}\n\n"
+                    )
+                } else if req_str.starts_with("POST /api/chat/document/128 ") {
+                    concat!(
+                        "data: {\"type\":\"delta\",\"text\":\"Verbrauch: 2.840 kWh.\"}\n\n",
+                        "data: {\"type\":\"done\",\"model\":\"gpt-4o-mini\"}\n\n"
+                    )
+                } else {
+                    panic!("Unexpected chat request: {req_str}");
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let cfg = ServerConfig {
+            base_url: format!("http://{addr}"),
+            api_key: "key-99".into(),
+        };
+
+        let mut rag_text = String::new();
+        let mut rag_sources = Vec::new();
+        let mut rag_model = None;
+        stream_rag_chat(&cfg, "Wie hoch ist mein Guthaben?", &[], |ev| match ev {
+            ChatStreamEvent::Sources(s) => rag_sources = s,
+            ChatStreamEvent::Delta(t) => rag_text.push_str(&t),
+            ChatStreamEvent::Done { model } => rag_model = model,
+            _ => {}
+        })
+        .unwrap();
+        assert_eq!(rag_text, "Du hast ein Guthaben von 42,80 EUR [1].");
+        assert_eq!(rag_sources.len(), 1);
+        assert_eq!(rag_sources[0].document_id, 128);
+        assert_eq!(rag_model.as_deref(), Some("gpt-4o-mini"));
+
+        let mut doc_text = String::new();
+        stream_document_chat(&cfg, 128, "Wie hoch war der Verbrauch?", &[], |ev| {
+            if let ChatStreamEvent::Delta(t) = ev {
+                doc_text.push_str(&t);
+            }
+        })
+        .unwrap();
+        assert_eq!(doc_text, "Verbrauch: 2.840 kWh.");
+
+        server.join().unwrap();
     }
 }

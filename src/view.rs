@@ -14,11 +14,12 @@ use rune_kit::{
     SegmentedControl, Switch, TextInput,
 };
 
-use crate::api::DocumentItem;
+use crate::api::{ChatRole, DocumentItem};
 use crate::icons;
 use crate::state::{
-    ACCENT_LABELS, ActiveTab, ConnectionBanner, DOC_SORT_LABELS, QueueStatus, QueuedDocument,
-    State, UPLOAD_PRESETS, appearance_from_index, appearance_to_index, format_bytes,
+    ACCENT_LABELS, ARCHIVE_CHAT_PROMPTS, ActiveTab, ChatMessage, ChatScope, ConnectionBanner,
+    DOC_CHAT_PROMPTS, DOC_SORT_LABELS, QueueStatus, QueuedDocument, State, UPLOAD_PRESETS,
+    appearance_from_index, appearance_to_index, format_bytes,
 };
 
 const DESKTOP_BREAKPOINT: f32 = 760.0;
@@ -1759,12 +1760,13 @@ fn doc_detail_pane(s: &State, t: tok::Theme, accent: Color, k: &Kit, show_back: 
         header_badges = header_badges.child(badge);
     }
 
+    let doc_title_for_chat = doc.title.clone();
     let open_label = if s.file_action_busy {
         "Lade…".to_string()
     } else {
         "Öffnen".to_string()
     };
-    let actions = row()
+    let actions_row_1 = row()
         .key("doc-actions-row")
         .w_full()
         .center_y()
@@ -1792,7 +1794,36 @@ fn doc_detail_pane(s: &State, t: tok::Theme, accent: Color, k: &Kit, show_back: 
             false,
             38.0,
             |s, tx| s.save_selected_document_file(tx),
-        ))
+        ));
+
+    let chat_doc_btn = row()
+        .key("doc-chat-btn")
+        .role("button")
+        .label("KI-Chat zu diesem Dokument starten")
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(36.0)
+        .px(12.0)
+        .center()
+        .gap(7.0)
+        .radius(10.0)
+        .fill(accent.alpha(0.12))
+        .border(1.0, accent.alpha(0.45))
+        .hover(accent.alpha(0.20))
+        .press(t.press)
+        .motion(motion::SNAPPY)
+        .on_press(move |s: &mut State| {
+            s.start_chat_for_document(doc_id, doc_title_for_chat.clone());
+        })
+        .child(icons::chat(15.0, accent))
+        .child(text("KI-Chat zum Dokument").font(type_::LABEL).color(accent));
+
+    let actions_row_2 = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(chat_doc_btn)
         .child(icon_action_button(
             "doc-web-btn",
             "Web-UI".to_string(),
@@ -1802,7 +1833,7 @@ fn doc_detail_pane(s: &State, t: tok::Theme, accent: Color, k: &Kit, show_back: 
             false,
             false,
             false,
-            38.0,
+            36.0,
             |s, tx| s.open_selected_in_browser(tx),
         ));
 
@@ -1823,7 +1854,8 @@ fn doc_detail_pane(s: &State, t: tok::Theme, accent: Color, k: &Kit, show_back: 
                 .wrap(),
         )
         .child(header_badges)
-        .child(actions);
+        .child(actions_row_1)
+        .child(actions_row_2);
 
     if let Some(msg) = &s.file_action_status {
         top_card = top_card.child(
@@ -2093,6 +2125,427 @@ fn doc_detail_pane(s: &State, t: tok::Theme, accent: Color, k: &Kit, show_back: 
     pane.child(top_card).child(meta_card).child(ocr_card)
 }
 
+fn chat_message_bubble(msg: &ChatMessage, t: tok::Theme, accent: Color, k: &Kit, is_desktop: bool) -> El {
+    let msg_id = msg.id;
+    match msg.role {
+        ChatRole::User => {
+            let max_w = if is_desktop { 520.0 } else { 310.0 };
+            let bubble = col()
+                .key(format!("chat-msg-{msg_id}"))
+                .max_w(max_w)
+                .px(14.0)
+                .py(10.0)
+                .radius(14.0)
+                .fill(accent.alpha(0.18))
+                .border(1.0, accent.alpha(0.45))
+                .child(text(msg.content.clone()).font(type_::BODY).color(t.text).wrap());
+
+            row()
+                .w_full()
+                .child(el().grow(1.0))
+                .child(bubble)
+        }
+        ChatRole::Assistant => {
+            let mut header_left = row()
+                .center_y()
+                .gap(6.0)
+                .child(icons::sparkles(14.0, accent))
+                .child(text("Paperless-AI").font(type_::LABEL).color(t.text));
+            if let Some(model) = &msg.model {
+                header_left = header_left.child(
+                    Badge::new(model.clone())
+                        .variant(BadgeVariant::Subtle)
+                        .build(k),
+                );
+            } else if msg.streaming {
+                header_left = header_left.child(
+                    Badge::new("Schreibt…")
+                        .variant(BadgeVariant::Accent)
+                        .build(k),
+                );
+            }
+
+            let mut header = row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(header_left);
+
+            if !msg.streaming && !msg.content.trim().is_empty() {
+                let copy_btn = row()
+                    .key(format!("chat-copy-{msg_id}"))
+                    .role("button")
+                    .label("Antwort kopieren")
+                    .focusable(true)
+                    .h(26.0)
+                    .px(8.0)
+                    .center()
+                    .gap(5.0)
+                    .radius(7.0)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .hover(t.hover)
+                    .press(t.press)
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.copy_chat_message(msg_id, tx))
+                    .child(icons::copy(12.0, t.text_secondary))
+                    .child(
+                        text("Kopieren")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(t.text_secondary),
+                    );
+                header = header.child(copy_btn);
+            }
+
+            let body = if let Some(err) = &msg.error {
+                text(err.clone())
+                    .font(type_::BODY)
+                    .color(Color::srgb_u8(235, 90, 90))
+                    .wrap()
+            } else if msg.content.trim().is_empty() && msg.streaming {
+                text("Durchsucht dein Archiv und formuliert eine Antwort…")
+                    .font(type_::BODY)
+                    .color(t.text_secondary)
+                    .wrap()
+            } else {
+                text(msg.content.clone())
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .wrap()
+            };
+
+            let mut card = col()
+                .key(format!("chat-msg-{msg_id}"))
+                .w_full()
+                .max_w(if is_desktop { 640.0 } else { 520.0 })
+                .px(14.0)
+                .py(12.0)
+                .gap(8.0)
+                .radius(14.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(header)
+                .child(body);
+
+            if !msg.sources.is_empty() {
+                let mut sources_col = col().w_full().gap(6.0).pt(4.0).child(
+                    text("QUELLEN")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(t.text_secondary),
+                );
+                for src in &msg.sources {
+                    let doc_id = src.document_id;
+                    let mut sub_parts = Vec::new();
+                    if let Some(c) = &src.correspondent {
+                        sub_parts.push(c.clone());
+                    }
+                    if let Some(d) = short_date(src.created.as_deref()) {
+                        sub_parts.push(d.to_string());
+                    }
+                    let sub_line = sub_parts.join(" · ");
+
+                    let mut src_info = col().grow(1.0).min_w(0.0).gap(2.0).child(
+                        text(format!("[{}] {}", src.n, src.title))
+                            .font(type_::LABEL)
+                            .color(t.text)
+                            .wrap(),
+                    );
+                    if !sub_line.is_empty() {
+                        src_info = src_info.child(
+                            text(sub_line)
+                                .font(TextStyle::new(11.5, 400.0))
+                                .color(t.text_secondary),
+                        );
+                    }
+
+                    sources_col = sources_col.child(
+                        row()
+                            .key(format!("chat-source-{msg_id}-{doc_id}"))
+                            .role("button")
+                            .label(format!("Quelle {} öffnen", src.title))
+                            .focusable(true)
+                            .w_full()
+                            .px(10.0)
+                            .py(8.0)
+                            .center_y()
+                            .gap(8.0)
+                            .radius(10.0)
+                            .fill(t.bg)
+                            .border(1.0, t.card_border)
+                            .hover(t.hover)
+                            .press(t.press)
+                            .on_press(move |s: &mut State| s.open_chat_source_document(doc_id))
+                            .child(icons::documents(15.0, accent))
+                            .child(src_info)
+                            .child(
+                                text("Öffnen →")
+                                    .font(TextStyle::new(11.5, 500.0))
+                                    .color(accent),
+                            ),
+                    );
+                }
+                card = card
+                    .child(el().w_full().h(1.0).fill(t.separator))
+                    .child(sources_col);
+            }
+
+            row().w_full().child(card)
+        }
+    }
+}
+
+fn chat_workspace(s: &State, t: tok::Theme, accent: Color, k: &Kit, is_desktop: bool) -> El {
+    let (title_text, subtitle_text, is_doc_scope) = match &s.chat_scope {
+        ChatScope::Archive => (
+            "KI-Chat · Gesamtes Archiv".to_string(),
+            "Stelle Fragen über alle deine Paperless-AI-Dokumente (RAG).".to_string(),
+            false,
+        ),
+        ChatScope::Document { id, title } => (
+            format!("Dokument-Chat (#{id})"),
+            title.clone(),
+            true,
+        ),
+    };
+
+    let mut header_actions = row().center_y().gap(6.0);
+    if is_doc_scope {
+        header_actions = header_actions.child(icon_action_button(
+            "chat-scope-archive-btn",
+            "Archiv".to_string(),
+            icons::arrow_left(13.0, t.text),
+            t,
+            accent,
+            false,
+            s.chat_streaming,
+            false,
+            30.0,
+            |s, _| s.switch_chat_to_archive(),
+        ));
+    }
+    if !s.chat_messages.is_empty() {
+        header_actions = header_actions.child(icon_action_button(
+            "chat-clear-btn",
+            "Neu".to_string(),
+            icons::trash(13.0, t.text_secondary),
+            t,
+            accent,
+            false,
+            s.chat_streaming,
+            false,
+            30.0,
+            |s, _| s.clear_chat(),
+        ));
+    }
+
+    let header_card = row()
+        .key("chat-header")
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .center_y()
+        .gap(10.0)
+        .radius(14.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            el()
+                .size(34.0, 34.0)
+                .radius(10.0)
+                .fill(accent.alpha(0.14))
+                .center()
+                .child(icons::sparkles(18.0, accent)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title_text).font(type_::TITLE).color(t.text).wrap())
+                .child(
+                    text(subtitle_text)
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(header_actions);
+
+    let mut feed_inner = col().key("chat-feed-inner").w_full().gap(10.0);
+
+    if !s.is_configured() {
+        feed_inner = feed_inner.child(setup_onboarding_banner(t, accent, k));
+    } else if s.chat_messages.is_empty() {
+        let prompts: &[&str] = if is_doc_scope {
+            &DOC_CHAT_PROMPTS
+        } else {
+            &ARCHIVE_CHAT_PROMPTS
+        };
+        let mut starter_col = col().w_full().gap(8.0);
+        for (idx, &prompt) in prompts.iter().enumerate() {
+            starter_col = starter_col.child(
+                row()
+                    .key(format!("chat-starter-{idx}"))
+                    .role("button")
+                    .label(prompt)
+                    .focusable(true)
+                    .w_full()
+                    .px(14.0)
+                    .py(11.0)
+                    .center_y()
+                    .justify_between()
+                    .gap(10.0)
+                    .radius(12.0)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .hover(t.hover)
+                    .press(t.press)
+                    .on_press(move |s: &mut State| s.send_chat_prompt(prompt))
+                    .child(
+                        text(prompt)
+                            .font(type_::LABEL)
+                            .color(t.text)
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(icons::send(14.0, accent)),
+            );
+        }
+
+        feed_inner = feed_inner.child(
+            col()
+                .key("chat-welcome")
+                .w_full()
+                .px(18.0)
+                .py(22.0)
+                .gap(14.0)
+                .radius(14.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    row()
+                        .center_y()
+                        .gap(10.0)
+                        .child(
+                            el()
+                                .size(38.0, 38.0)
+                                .radius(10.0)
+                                .fill(accent.alpha(0.14))
+                                .center()
+                                .child(icons::chat(20.0, accent)),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(if is_doc_scope {
+                                        "Fragen zu diesem Dokument stellen"
+                                    } else {
+                                        "Frag dein Paperless-AI Archiv"
+                                    })
+                                    .font(type_::TITLE)
+                                    .color(t.text),
+                                )
+                                .child(
+                                    text("Die KI antwortet direkt aus deinen Dokumenten inkl. anklickbaren Quellen.")
+                                        .font(type_::BODY)
+                                        .color(t.text_secondary)
+                                        .wrap(),
+                                ),
+                        ),
+                )
+                .child(starter_col),
+        );
+    } else {
+        for msg in &s.chat_messages {
+            feed_inner = feed_inner.child(chat_message_bubble(msg, t, accent, k, is_desktop));
+        }
+    }
+
+    let feed_scroll = col()
+        .key("chat-feed")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .pr(2.0)
+        .child(feed_inner);
+
+    let placeholder = if is_doc_scope {
+        "Frage zum Dokument stellen…"
+    } else {
+        "Frage an dein Archiv stellen…"
+    };
+    let can_send = !s.chat_streaming && !s.chat_input.text.trim().is_empty();
+
+    let mut composer = col()
+        .key("chat-composer")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(6.0)
+        .radius(14.0)
+        .fill(t.card)
+        .border(1.0, t.card_border);
+
+    if let Some(status) = &s.chat_status {
+        composer = composer.child(
+            text(status.clone())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+
+    composer = composer.child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(
+                TextInput::new(&s.chat_input)
+                    .label("Chat-Nachricht")
+                    .placeholder(placeholder)
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.chat_input)
+                    .on_submit(|s: &mut State, _: &mut Tx| s.send_chat_message())
+                    .build(k)
+                    .key("chat-input")
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(icon_action_button(
+                "chat-send-btn",
+                if s.chat_streaming {
+                    "…".to_string()
+                } else {
+                    "Senden".to_string()
+                },
+                icons::send(15.0, t.knob),
+                t,
+                accent,
+                true,
+                !can_send,
+                false,
+                36.0,
+                |s, _| s.send_chat_message(),
+            )),
+    );
+
+    col()
+        .key("chat-workspace")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .child(header_card)
+        .child(feed_scroll)
+        .child(composer)
+}
+
 fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
     let nav_item = |key: &'static str,
                     label: &'static str,
@@ -2194,6 +2647,13 @@ fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
                     s.docs_total.map(|c| c as usize),
                 ))
                 .child(nav_item(
+                    "nav-chat",
+                    "KI-Chat",
+                    ActiveTab::Chat,
+                    icons::chat,
+                    None,
+                ))
+                .child(nav_item(
                     "nav-settings",
                     "Einstellungen",
                     ActiveTab::Settings,
@@ -2209,9 +2669,9 @@ fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
                 .child(text("SHORTCUTS").font(type_::SECTION).color(t.text_secondary))
                 .child(text("Ctrl+O  Dateien öffnen").font(type_::BODY).color(t.text_secondary))
                 .child(text("Ctrl+D  Dokumente").font(type_::BODY).color(t.text_secondary))
+                .child(text("Ctrl+K  KI-Chat").font(type_::BODY).color(t.text_secondary))
                 .child(text("Ctrl+R  Aktualisieren").font(type_::BODY).color(t.text_secondary))
-                .child(text("Ctrl+,  Einstellungen").font(type_::BODY).color(t.text_secondary))
-                .child(text("F11     Vollbild").font(type_::BODY).color(t.text_secondary)),
+                .child(text("Ctrl+,  Einstellungen").font(type_::BODY).color(t.text_secondary)),
         )
 }
 
@@ -2303,6 +2763,22 @@ fn desktop_layout(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) 
                         .child(right_col),
                 )
         }
+        ActiveTab::Chat => col()
+            .key("content")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .h_full()
+            .px(24.0)
+            .py(18.0)
+            .child(
+                col()
+                    .w_full()
+                    .max_w(780.0)
+                    .h_full()
+                    .min_h(0.0)
+                    .child(chat_workspace(s, t, accent, k, true)),
+            ),
         ActiveTab::Settings => col()
             .key("content")
             .grow(1.0)
@@ -2411,6 +2887,13 @@ fn mobile_bottom_nav(s: &State, t: tok::Theme, accent: Color, bottom_inset: f32)
                     None,
                 ))
                 .child(tab_btn(
+                    "mob-nav-chat",
+                    "Chat",
+                    ActiveTab::Chat,
+                    icons::chat,
+                    None,
+                ))
+                .child(tab_btn(
                     "mob-nav-settings",
                     "Einstellungen",
                     ActiveTab::Settings,
@@ -2460,70 +2943,90 @@ fn mobile_layout(
         )
         .child(connection_pill(s, k));
 
-    let body = match s.tab {
-        ActiveTab::Send => {
-            let mut c = col().key("send-tab").w_full().gap(12.0);
-            if !s.is_configured() {
-                c = c.child(setup_onboarding_banner(t, accent, k));
-            }
-            c = c
-                .child(
-                    section_card(t, "intake-card", "DOKUMENTE HINZUFÜGEN")
-                        .child(intake_buttons(t, accent, true)),
-                )
-                .child(queue_card(s, t, accent, k, false))
-                .child(metadata_card(s, t, accent, k, false))
-                .child(send_action_row(s, t, accent));
-            if !s.recent_uploads.is_empty() || s.uploading || !s.queue.is_empty() {
-                c = c.child(status_card(s, t));
-            }
-            c
-        }
-        ActiveTab::Documents => {
-            if s.selected_doc_id.is_some() {
-                doc_detail_pane(s, t, accent, k, true)
+    let main_area = if s.tab == ActiveTab::Chat {
+        col()
+            .key("content")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .pt(12.0 + top)
+            .pr(16.0 + right)
+            .pb(if keyboard_open {
+                12.0 + keyboard_inset
             } else {
-                col()
-                    .key("docs-tab")
-                    .w_full()
-                    .gap(12.0)
-                    .child(docs_toolbar(s, t, accent, k, true))
-                    .child(doc_list_column(s, t, accent, k))
+                12.0
+            })
+            .pl(16.0 + left)
+            .gap(12.0)
+            .child(header)
+            .child(chat_workspace(s, t, accent, k, false))
+    } else {
+        let body = match s.tab {
+            ActiveTab::Send => {
+                let mut c = col().key("send-tab").w_full().gap(12.0);
+                if !s.is_configured() {
+                    c = c.child(setup_onboarding_banner(t, accent, k));
+                }
+                c = c
+                    .child(
+                        section_card(t, "intake-card", "DOKUMENTE HINZUFÜGEN")
+                            .child(intake_buttons(t, accent, true)),
+                    )
+                    .child(queue_card(s, t, accent, k, false))
+                    .child(metadata_card(s, t, accent, k, false))
+                    .child(send_action_row(s, t, accent));
+                if !s.recent_uploads.is_empty() || s.uploading || !s.queue.is_empty() {
+                    c = c.child(status_card(s, t));
+                }
+                c
             }
-        }
-        ActiveTab::Settings => settings_content(s, t, dark, accent, k),
+            ActiveTab::Documents => {
+                if s.selected_doc_id.is_some() {
+                    doc_detail_pane(s, t, accent, k, true)
+                } else {
+                    col()
+                        .key("docs-tab")
+                        .w_full()
+                        .gap(12.0)
+                        .child(docs_toolbar(s, t, accent, k, true))
+                        .child(doc_list_column(s, t, accent, k))
+                }
+            }
+            ActiveTab::Settings => settings_content(s, t, dark, accent, k),
+            ActiveTab::Chat => unreachable!(),
+        };
+
+        let inner = col()
+            .w_full()
+            .max_w(520.0)
+            .self_center()
+            .gap(14.0)
+            .child(header)
+            .child(body);
+
+        col()
+            .key("content")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .pt(12.0 + top)
+            .pr(16.0 + right)
+            .pb(if keyboard_open {
+                16.0 + keyboard_inset
+            } else {
+                16.0
+            })
+            .pl(16.0 + left)
+            .child(inner)
     };
-
-    let inner = col()
-        .w_full()
-        .max_w(520.0)
-        .self_center()
-        .gap(14.0)
-        .child(header)
-        .child(body);
-
-    let scroll = col()
-        .key("content")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .pt(12.0 + top)
-        .pr(16.0 + right)
-        .pb(if keyboard_open {
-            16.0 + keyboard_inset
-        } else {
-            16.0
-        })
-        .pl(16.0 + left)
-        .child(inner);
 
     let mut shell = col()
         .key("mobile-shell")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(scroll);
+        .child(main_area);
     if !keyboard_open {
         shell = shell.child(mobile_bottom_nav(s, t, accent, bottom));
     }

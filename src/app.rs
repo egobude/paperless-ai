@@ -8,10 +8,12 @@ use rune::{App, AppSpec, ColorScheme, FileHandle, Key, KeyEvent, SharedContent, 
 use rune::{MenuItem, Shortcut, Titlebar, WindowPlacement};
 use rune_notify::Identity;
 
-use crate::api::{DocumentDetail, DocumentItem, MetadataCatalog, NamedItem};
+use crate::api::{ChatRole, DocumentDetail, DocumentItem, MetadataCatalog, NamedItem, RagSource};
 #[cfg(not(target_os = "android"))]
 use crate::state::load_placement;
-use crate::state::{APP_ID, APP_NAME, ActiveTab, ConnectionBanner, QueueStatus, State};
+use crate::state::{
+    APP_ID, APP_NAME, ActiveTab, ChatMessage, ChatScope, ConnectionBanner, QueueStatus, State,
+};
 use crate::view;
 
 const DEMO_DOC_THUMB_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="420" viewBox="0 0 320 420">
@@ -170,10 +172,46 @@ fn populate_demo_documents(s: &mut State, select_first: bool) {
     }
 }
 
+fn populate_demo_chat(s: &mut State) {
+    populate_demo_documents(s, false);
+    s.tab = ActiveTab::Chat;
+    s.chat_scope = ChatScope::Archive;
+    s.chat_messages = vec![
+        ChatMessage {
+            id: 1,
+            role: ChatRole::User,
+            content: "Wie hoch war mein Strom-Guthaben 2026 und wann wird es ausgezahlt?".into(),
+            sources: Vec::new(),
+            model: None,
+            streaming: false,
+            error: None,
+        },
+        ChatMessage {
+            id: 2,
+            role: ChatRole::Assistant,
+            content: "Laut der Jahresabrechnung der Stadtwerke Münster [1] beträgt dein Guthaben 42,80 EUR bei einem Jahresverbrauch von 2.840 kWh (Abschlagszahlungen: 960,00 EUR).\n\nDas Guthaben wird bis zum 31.03.2026 automatisch auf dein hinterlegtes Konto erstattet.".into(),
+            sources: vec![RagSource {
+                n: 1,
+                document_id: 128,
+                title: "Stromrechnung Jahresabrechnung 2026".into(),
+                correspondent: Some("Stadtwerke Münster".into()),
+                created: Some("2026-03-14".into()),
+                snippet: "Guthaben: 42,80 EUR".into(),
+                url: "/documents/128".into(),
+            }],
+            model: Some("gpt-4o-mini".into()),
+            streaming: false,
+            error: None,
+        },
+    ];
+    s.next_chat_id = 3;
+}
+
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Command('o') => view::pick_documents(tx),
         Key::Command('d') => s.open_documents_tab(),
+        Key::Command('k') => s.open_chat_tab(),
         Key::Command('r') if s.tab == ActiveTab::Documents => s.load_documents(false),
         Key::Command('q') => tx.quit(),
         Key::Command('m') => tx.minimize(),
@@ -221,6 +259,14 @@ fn desktop_menu_items() -> Vec<MenuItem<State>> {
             .id("file-docs")
             .menu("Datei"),
             "mod+d",
+        ),
+        with_shortcut(
+            MenuItem::new("KI-Chat öffnen", |s: &mut State, _: &mut Tx| {
+                s.open_chat_tab();
+            })
+            .id("file-chat")
+            .menu("Datei"),
+            "mod+k",
         ),
         with_shortcut(
             MenuItem::new("Dokumente aktualisieren", |s: &mut State, _: &mut Tx| {
@@ -314,6 +360,7 @@ pub fn start() {
         on_key: Some(on_key),
         scenes: &[
             ("default", |_| {}),
+            ("chat-dark", populate_demo_chat),
             ("docs-dark", |s| populate_demo_documents(s, true)),
             ("docs-list", |s| populate_demo_documents(s, false)),
             ("send-ready", |s| {
@@ -586,5 +633,41 @@ mod tests {
         rt.state.save_edit_document();
         assert!(!rt.state.editing_doc);
         assert_eq!(rt.state.documents[0].title, "Stromrechnung 2026 (Geprüft)");
+    }
+
+    #[test]
+    fn desktop_and_mobile_chat_tab_sends_prompts_and_opens_source_documents() {
+        let mut initial = State::default();
+        populate_demo_chat(&mut initial);
+        let mut rt = Runtime::new(initial, view::view, (980.0, 680.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("chat-header").is_some());
+        assert!(rt.find("chat-composer").is_some());
+        assert!(rt.find("chat-source-2-128").is_some());
+
+        // Clicking a RAG citation opens the referenced document directly.
+        let (sx, sy) = rt.find("chat-source-2-128").unwrap();
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tab, ActiveTab::Documents);
+        assert_eq!(rt.state.selected_doc_id, Some(128));
+
+        // Clicking "KI-Chat zum Dokument" switches to document-scoped chat.
+        let (cx, cy) = rt.find("doc-chat-btn").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tab, ActiveTab::Chat);
+        assert!(matches!(rt.state.chat_scope, ChatScope::Document { id: 128, .. }));
+        assert!(rt.find("chat-starter-0").is_some());
+
+        // Clicking a starter prompt sends a message immediately.
+        let (px, py) = rt.find("chat-starter-0").unwrap();
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.chat_messages.len(), 2);
     }
 }

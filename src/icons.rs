@@ -362,3 +362,16 @@ pub fn camera(size: f32, color: Color) -> El {
         color,
     )
 }
+
+/// Chat bubble icon (AI RAG & document chat tab).
+pub fn chat(size: f32, color: Color) -> El {
+    stroke_icon(
+        &[
+            "M5 5 H19 A2 2 0 0 1 21 7 V15 A2 2 0 0 1 19 17 H9 L4 21 V7 A2 2 0 0 1 5 5 Z",
+            "M8.5 10 H15.5",
+            "M8.5 13 H13",
+        ],
+        size,
+        color,
+    )
+}

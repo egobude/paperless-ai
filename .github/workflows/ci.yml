@@ -57,10 +57,12 @@ jobs:
           mkdir -p snapshots
           cargo run --locked -- --snap snapshots/desktop-send-dark.png --scene send-ready
           cargo run --locked -- --snap snapshots/desktop-docs-dark.png --scene docs-dark
+          cargo run --locked -- --snap snapshots/desktop-chat-dark.png --scene chat-dark
           cargo run --locked -- --snap snapshots/desktop-settings-light.png --scene settings-light
           cargo run --locked -- --snap snapshots/mobile-send-dark.png --size 412x820 --scene send-ready
           cargo run --locked -- --snap snapshots/mobile-docs-list.png --size 412x820 --scene docs-list
           cargo run --locked -- --snap snapshots/mobile-docs-detail.png --size 412x820 --scene docs-dark
+          cargo run --locked -- --snap snapshots/mobile-chat-dark.png --size 412x820 --scene chat-dark
 
       - name: Upload UI snapshot artifacts
         uses: actions/upload-artifact@v4

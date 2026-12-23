@@ -7,16 +7,17 @@
 use rune::tok::{self, TextStyle, motion, type_};
 use rune::{
     Color, ColorScheme, Cx, El, FileDialogOptions, PhotoFilter, PhotoPickerOptions, ScrollSpec,
-    Tx, col, el, row, text,
+    SurfaceFit, Tx, col, el, row, text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Field, Kit, PaletteSeed,
     SegmentedControl, Switch, TextInput,
 };
 
+use crate::api::DocumentItem;
 use crate::state::{
-    ACCENT_LABELS, ActiveTab, ConnectionBanner, QueueStatus, QueuedDocument, State,
-    appearance_from_index, appearance_to_index, format_bytes,
+    ACCENT_LABELS, ActiveTab, ConnectionBanner, DOC_SORT_LABELS, QueueStatus, QueuedDocument,
+    State, appearance_from_index, appearance_to_index, format_bytes,
 };
 
 const DESKTOP_BREAKPOINT: f32 = 760.0;
@@ -818,6 +819,643 @@ fn settings_content(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit
         .child(appearance_card)
 }
 
+fn parse_hex_color(hex: &str) -> Option<Color> {
+    let raw = hex.trim().strip_prefix('#')?;
+    if raw.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+    Some(Color::srgba_u8(r, g, b, 255))
+}
+
+fn file_kind_label(doc: &DocumentItem) -> &'static str {
+    let mime = doc.mime_type.as_deref().unwrap_or("");
+    if mime.contains("pdf") {
+        "PDF"
+    } else if mime.starts_with("image/") {
+        "IMG"
+    } else if mime.contains("word") || mime.contains("officedocument") || mime.contains("text") {
+        "DOC"
+    } else {
+        "FILE"
+    }
+}
+
+fn short_date(raw: Option<&str>) -> Option<&str> {
+    let s = raw?.trim();
+    if s.len() >= 10 {
+        Some(&s[..10])
+    } else if !s.is_empty() {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn doc_status_badge(status: Option<&str>, k: &Kit) -> Option<El> {
+    let (label, variant) = match status? {
+        "processed" => ("KI fertig", BadgeVariant::Success),
+        "failed" => ("Fehler", BadgeVariant::Danger),
+        "skipped" => ("Übersprungen", BadgeVariant::Neutral),
+        _ => return None,
+    };
+    Some(Badge::new(label).variant(variant).build(k))
+}
+
+fn tag_pills_row(s: &State, tag_ids: &[u64], t: tok::Theme, max_tags: usize) -> Option<El> {
+    if tag_ids.is_empty() {
+        return None;
+    }
+    let mut pills = row().w_full().center_y().gap(6.0);
+    for &tid in tag_ids.iter().take(max_tags) {
+        let name = s.metadata.tag_name(tid);
+        let dot_color = s
+            .metadata
+            .tags
+            .get(&tid)
+            .and_then(|item| item.color.as_deref())
+            .and_then(parse_hex_color);
+        let mut pill = row()
+            .center_y()
+            .gap(4.0)
+            .px(7.0)
+            .py(2.0)
+            .radius(999.0)
+            .fill(t.bg)
+            .border(1.0, t.card_border);
+        if let Some(c) = dot_color {
+            pill = pill.child(el().size(6.0, 6.0).radius(3.0).fill(c));
+        }
+        pill = pill.child(
+            text(name)
+                .font(TextStyle::new(11.0, 500.0))
+                .color(t.text_secondary),
+        );
+        pills = pills.child(pill);
+    }
+    if tag_ids.len() > max_tags {
+        pills = pills.child(
+            text(format!("+{}", tag_ids.len() - max_tags))
+                .font(TextStyle::new(11.0, 500.0))
+                .color(t.text_secondary),
+        );
+    }
+    Some(pills)
+}
+
+fn docs_toolbar(s: &State, t: tok::Theme, k: &Kit, compact: bool) -> El {
+    let mut search_row = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            TextInput::new(&s.doc_search)
+                .label("Dokumente durchsuchen")
+                .placeholder("Suchen (Titel, Volltext, tag:Steuer…)")
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.doc_search)
+                .on_submit(|s: &mut State, _: &mut Tx| s.load_documents(false))
+                .build(k)
+                .key("doc-search-input")
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            Button::new("Suchen")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State| s.load_documents(false))
+                .build(k)
+                .key("doc-search-btn"),
+        );
+
+    if !s.doc_search.text.is_empty() {
+        search_row = search_row.child(
+            Button::new("×")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State| s.clear_doc_search())
+                .build(k)
+                .key("doc-search-clear-btn"),
+        );
+    }
+
+    let count_text = if s.docs_loading {
+        "Lade Dokumente…".to_string()
+    } else if let Some(total) = s.docs_total {
+        if total == 1 {
+            "1 Dokument im Archiv".to_string()
+        } else {
+            format!("{total} Dokumente im Archiv")
+        }
+    } else if !s.documents.is_empty() {
+        format!("{} geladen", s.documents.len())
+    } else if s.is_configured() {
+        "Bereit zum Laden".to_string()
+    } else {
+        "Server nicht konfiguriert".to_string()
+    };
+
+    let sort_control = SegmentedControl::new(&DOC_SORT_LABELS, Some(s.doc_sort_idx))
+        .key("doc-sort-segmented")
+        .label("Sortierung")
+        .fit()
+        .on_pick(|s: &mut State, idx: usize, _: &mut Tx| s.set_doc_sort(idx))
+        .build(k);
+
+    let refresh_btn = Button::new(if s.docs_loading { "Lädt…" } else { "Aktualisieren" })
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(s.docs_loading)
+        .on_press(|s: &mut State| s.load_documents(false))
+        .build(k)
+        .key("doc-refresh-btn");
+
+    let controls_row = if compact {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(text(count_text).font(type_::BODY).color(t.text_secondary))
+                    .child(refresh_btn),
+            )
+            .child(sort_control)
+    } else {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .child(text(count_text).font(type_::BODY).color(t.text_secondary))
+            .child(
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(sort_control)
+                    .child(refresh_btn),
+            )
+    };
+
+    col()
+        .key("docs-toolbar")
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(search_row)
+        .child(controls_row)
+}
+
+fn doc_list_item(s: &State, doc: &DocumentItem, t: tok::Theme, accent: Color, k: &Kit) -> El {
+    let doc_id = doc.id;
+    let selected = s.selected_doc_id == Some(doc_id);
+
+    let mut thumb = el()
+        .size(44.0, 58.0)
+        .radius(6.0)
+        .clip_rounded(6.0)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .center();
+    if let Some(img) = s.thumbnails.get(&doc_id) {
+        thumb = thumb.pixels_fit(img.pixels(), SurfaceFit::Fit);
+    } else {
+        thumb = thumb.child(
+            text(file_kind_label(doc))
+                .font(TextStyle::new(10.0, 700.0))
+                .color(t.text_secondary),
+        );
+    }
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(cid) = doc.correspondent {
+        meta_parts.push(s.metadata.correspondent_name(cid));
+    }
+    if let Some(date) = short_date(doc.created.as_deref().or(doc.added.as_deref())) {
+        meta_parts.push(date.to_string());
+    }
+    if let Some(pages) = doc.page_count {
+        meta_parts.push(format!("{pages} S."));
+    }
+    let meta_line = if meta_parts.is_empty() {
+        format!("Dokument #{doc_id}")
+    } else {
+        meta_parts.join(" · ")
+    };
+
+    let mut title_row = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(6.0)
+        .child(
+            text(doc.title.clone())
+                .font(type_::LABEL)
+                .color(t.text)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if let Some(badge) = doc_status_badge(doc.status.as_deref(), k) {
+        title_row = title_row.child(badge);
+    }
+
+    let mut info = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(title_row)
+        .child(
+            text(meta_line)
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    if let Some(pills) = tag_pills_row(s, &doc.tags, t, 3) {
+        info = info.child(pills);
+    }
+
+    row()
+        .key(format!("doc-item-{doc_id}"))
+        .role("button")
+        .label(format!("Dokument {} öffnen", doc.title))
+        .checked(selected)
+        .focusable(true)
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(if selected {
+            accent.alpha(0.14)
+        } else {
+            t.card
+        })
+        .border(
+            if selected { 1.5 } else { 1.0 },
+            if selected { accent } else { t.card_border },
+        )
+        .hover(t.hover)
+        .press(t.press)
+        .on_press(move |s: &mut State| s.select_document(doc_id))
+        .child(thumb)
+        .child(info)
+}
+
+fn doc_list_column(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
+    let mut list = col().key("docs-list").w_full().gap(8.0);
+
+    if let Some(err) = &s.docs_error {
+        list = list.child(
+            col()
+                .w_full()
+                .px(14.0)
+                .py(12.0)
+                .gap(8.0)
+                .radius(12.0)
+                .fill(t.card)
+                .border(1.0, Color::srgba_u8(220, 72, 72, 160))
+                .child(text(err.clone()).font(type_::BODY).color(t.text).wrap())
+                .child(
+                    Button::new("Einstellungen öffnen")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.tab = ActiveTab::Settings)
+                        .build(k)
+                        .key("docs-err-settings-btn"),
+                ),
+        );
+    } else if !s.is_configured() {
+        list = list.child(
+            col()
+                .w_full()
+                .px(16.0)
+                .py(18.0)
+                .gap(10.0)
+                .radius(14.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    text("Paperless-AI Server noch nicht verbunden")
+                        .font(type_::LABEL)
+                        .color(t.text),
+                )
+                .child(
+                    text("Hinterlege deine Server-URL und deinen API-Key in den Einstellungen, um deine Dokumente anzuzeigen.")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                )
+                .child(
+                    Button::new("Zu den Einstellungen")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut State| s.tab = ActiveTab::Settings)
+                        .build(k)
+                        .key("docs-setup-btn"),
+                ),
+        );
+    } else if s.docs_loading && s.documents.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .px(16.0)
+                .py(22.0)
+                .center()
+                .radius(14.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    text("Lade Dokumente von Paperless-AI…")
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                ),
+        );
+    } else if s.documents.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .px(16.0)
+                .py(20.0)
+                .gap(8.0)
+                .radius(14.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    text("Keine Dokumente gefunden")
+                        .font(type_::LABEL)
+                        .color(t.text),
+                )
+                .child(
+                    text("Passe den Suchbegriff an oder lade neue Dokumente im Tab „Senden“ hoch.")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    } else {
+        for doc in &s.documents {
+            list = list.child(doc_list_item(s, doc, t, accent, k));
+        }
+        if s.docs_next_cursor.is_some() {
+            list = list.child(
+                Button::new(if s.docs_loading_more {
+                    "Lade weitere Dokumente…"
+                } else {
+                    "Weitere Dokumente laden"
+                })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .disabled(s.docs_loading_more)
+                .on_press(|s: &mut State| s.load_documents(true))
+                .build(k)
+                .key("docs-load-more-btn")
+                .w_full(),
+            );
+        }
+    }
+
+    list
+}
+
+fn meta_kv_row(label: &'static str, value: String, t: tok::Theme) -> El {
+    row()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text(label)
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .w(104.0),
+        )
+        .child(
+            text(value)
+                .font(type_::LABEL)
+                .color(t.text)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
+fn doc_detail_pane(s: &State, t: tok::Theme, k: &Kit, show_back: bool) -> El {
+    let mut pane = col().key("doc-detail-pane").w_full().gap(12.0);
+
+    if show_back {
+        pane = pane.child(
+            row().w_full().child(
+                Button::new("← Zurück zur Übersicht")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut State| {
+                        s.selected_doc_id = None;
+                        s.file_action_status = None;
+                    })
+                    .build(k)
+                    .key("doc-back-btn"),
+            ),
+        );
+    }
+
+    let Some(doc) = s.selected_document_item() else {
+        return pane.child(
+            col()
+                .w_full()
+                .px(20.0)
+                .py(36.0)
+                .center()
+                .gap(8.0)
+                .radius(14.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    text("Dokument auswählen")
+                        .font(type_::TITLE)
+                        .color(t.text),
+                )
+                .child(
+                    text("Klicke links auf ein Dokument, um Vorschau, Metadaten und erkannten Text anzuzeigen oder die Datei zu öffnen.")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    };
+
+    let doc_id = doc.id;
+    let detail = s
+        .selected_detail
+        .as_ref()
+        .filter(|d| d.item.id == doc_id);
+
+    // Visual preview box (rendered thumbnail from Paperless-AI)
+    let mut preview_box = el()
+        .key("doc-preview-img")
+        .w_full()
+        .h(230.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .center();
+    if let Some(img) = s.thumbnails.get(&doc_id) {
+        preview_box = preview_box.pixels_fit(img.pixels(), SurfaceFit::Fit);
+    } else if s.thumb_failed.contains(&doc_id) {
+        preview_box = preview_box.child(
+            text("Keine Bildvorschau – mit „Öffnen“ direkt anzeigen")
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    } else {
+        preview_box = preview_box.child(
+            text("Vorschau wird geladen…")
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        );
+    }
+
+    let mut header_badges = row()
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(Badge::new(format!("#{doc_id}")).variant(BadgeVariant::Neutral).build(k))
+        .child(Badge::new(file_kind_label(doc)).variant(BadgeVariant::Subtle).build(k));
+    if let Some(badge) = doc_status_badge(doc.status.as_deref(), k) {
+        header_badges = header_badges.child(badge);
+    }
+
+    let open_label = if s.file_action_busy {
+        "Lade…"
+    } else {
+        "Öffnen"
+    };
+    let actions = row()
+        .key("doc-actions-row")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            Button::new(open_label)
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .disabled(s.file_action_busy)
+                .on_press(|s: &mut State| s.open_selected_document_file())
+                .build(k)
+                .key("doc-open-btn")
+                .grow(1.0),
+        )
+        .child(
+            Button::new("Speichern")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .disabled(s.file_action_busy)
+                .on_press(|s: &mut State, tx: &mut Tx| s.save_selected_document_file(tx))
+                .build(k)
+                .key("doc-save-btn"),
+        )
+        .child(
+            Button::new("Web-UI")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State, tx: &mut Tx| s.open_selected_in_browser(tx))
+                .build(k)
+                .key("doc-web-btn"),
+        );
+
+    let mut top_card = col()
+        .key("doc-preview-card")
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(preview_box)
+        .child(
+            text(doc.title.clone())
+                .font(TextStyle::new(17.0, 600.0))
+                .color(t.text)
+                .wrap(),
+        )
+        .child(header_badges)
+        .child(actions);
+
+    if let Some(msg) = &s.file_action_status {
+        top_card = top_card.child(
+            text(msg.clone())
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+
+    // Metadata card
+    let mut meta_card = section_card(t, "doc-meta-card", "METADATEN");
+    if let Some(cid) = doc.correspondent {
+        meta_card = meta_card.child(meta_kv_row("Korrespondent", s.metadata.correspondent_name(cid), t));
+    }
+    if let Some(dtid) = doc.document_type {
+        meta_card = meta_card.child(meta_kv_row("Dokumenttyp", s.metadata.document_type_name(dtid), t));
+    }
+    if let Some(created) = short_date(doc.created.as_deref()) {
+        meta_card = meta_card.child(meta_kv_row("Erstellt", created.to_string(), t));
+    }
+    if let Some(added) = short_date(doc.added.as_deref()) {
+        meta_card = meta_card.child(meta_kv_row("Hinzugefügt", added.to_string(), t));
+    }
+    if let Some(pages) = doc.page_count {
+        meta_card = meta_card.child(meta_kv_row("Seiten", pages.to_string(), t));
+    }
+    if let Some(fname) = &doc.original_file_name {
+        meta_card = meta_card.child(meta_kv_row("Datei", fname.clone(), t));
+    }
+    if let Some(pills) = tag_pills_row(s, &doc.tags, t, 12) {
+        meta_card = meta_card
+            .child(el().w_full().h(1.0).fill(t.separator))
+            .child(pills);
+    }
+
+    // OCR / extracted text card
+    let ocr_body = if s.detail_loading && detail.is_none() {
+        "Lade Dokumentinhalt…".to_string()
+    } else if let Some(err) = &s.detail_error {
+        err.clone()
+    } else if let Some(d) = detail {
+        let trimmed = d.content.trim();
+        if trimmed.is_empty() {
+            "Kein extrahierter Text für dieses Dokument vorhanden.".to_string()
+        } else if trimmed.chars().count() > 4000 {
+            let cut: String = trimmed.chars().take(4000).collect();
+            format!("{cut}…\n\n(Gekürzt – vollständiges Dokument über „Öffnen“ ansehen)")
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        "Tippe auf ein Dokument, um den erkannten Text zu laden.".to_string()
+    };
+
+    let ocr_card = section_card(t, "doc-ocr-card", "ERKANNTER TEXT (OCR)").child(
+        text(ocr_body)
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap(),
+    );
+
+    pane.child(top_card).child(meta_card).child(ocr_card)
+}
+
 fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
     let nav_item = |key: &'static str, label: &'static str, target: ActiveTab, badge: Option<usize>| {
         let active = s.tab == target;
@@ -836,7 +1474,13 @@ fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
             .fill(if active { accent.alpha(0.16) } else { Color::TRANSPARENT })
             .hover(t.hover)
             .press(t.press)
-            .on_press(move |s: &mut State| s.tab = target)
+            .on_press(move |s: &mut State| {
+                if target == ActiveTab::Documents {
+                    s.open_documents_tab();
+                } else {
+                    s.tab = target;
+                }
+            })
             .child(
                 text(label)
                     .font(type_::LABEL)
@@ -873,7 +1517,7 @@ fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
                         .color(t.text),
                 )
                 .child(
-                    text("Desktop Uploader")
+                    text("Desktop App")
                         .font(type_::BODY)
                         .color(t.text_secondary),
                 ),
@@ -891,6 +1535,12 @@ fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
                     Some(s.pending_count()),
                 ))
                 .child(nav_item(
+                    "nav-documents",
+                    "Dokumente",
+                    ActiveTab::Documents,
+                    s.docs_total.map(|c| c as usize),
+                ))
+                .child(nav_item(
                     "nav-settings",
                     "Einstellungen",
                     ActiveTab::Settings,
@@ -904,14 +1554,56 @@ fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
                 .gap(4.0)
                 .child(text("SHORTCUTS").font(type_::SECTION).color(t.text_secondary))
                 .child(text("Ctrl+O  Dateien öffnen").font(type_::BODY).color(t.text_secondary))
+                .child(text("Ctrl+D  Dokumente").font(type_::BODY).color(t.text_secondary))
+                .child(text("Ctrl+R  Aktualisieren").font(type_::BODY).color(t.text_secondary))
                 .child(text("Ctrl+,  Einstellungen").font(type_::BODY).color(t.text_secondary))
-                .child(text("F11     Vollbild").font(type_::BODY).color(t.text_secondary))
-                .child(text("Ctrl+Q  Beenden").font(type_::BODY).color(t.text_secondary)),
+                .child(text("F11     Vollbild").font(type_::BODY).color(t.text_secondary)),
         )
 }
 
 fn desktop_layout(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) -> El {
-    let main_area = match s.tab {
+    let content_pane = match s.tab {
+        ActiveTab::Documents => {
+            let list_scroll = col()
+                .key("desktop-docs-list")
+                .w(340.0)
+                .h_full()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .pr(4.0)
+                .child(doc_list_column(s, t, accent, k));
+
+            let detail_scroll = col()
+                .key("desktop-docs-detail")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .pr(4.0)
+                .child(doc_detail_pane(s, t, k, false));
+
+            col()
+                .key("content")
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .h_full()
+                .px(24.0)
+                .py(18.0)
+                .gap(14.0)
+                .child(docs_toolbar(s, t, k, false))
+                .child(
+                    row()
+                        .key("desktop-docs-split")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .gap(16.0)
+                        .child(list_scroll)
+                        .child(detail_scroll),
+                )
+        }
         ActiveTab::Send => {
             let left_col = col()
                 .key("desktop-send-left")
@@ -933,29 +1625,40 @@ fn desktop_layout(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) 
                 .child(metadata_card(s, t, accent, k, true))
                 .child(status_card(s, t));
 
-            row()
-                .key("desktop-workspace")
-                .w_full()
-                .gap(16.0)
-                .child(left_col)
-                .child(right_col)
+            col()
+                .key("content")
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .h_full()
+                .scroll(ScrollSpec::default())
+                .px(24.0)
+                .py(20.0)
+                .child(
+                    row()
+                        .key("desktop-workspace")
+                        .w_full()
+                        .gap(16.0)
+                        .child(left_col)
+                        .child(right_col),
+                )
         }
         ActiveTab::Settings => col()
-            .w_full()
-            .max_w(620.0)
-            .child(settings_content(s, t, dark, accent, k)),
+            .key("content")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .h_full()
+            .scroll(ScrollSpec::default())
+            .px(24.0)
+            .py(20.0)
+            .child(
+                col()
+                    .w_full()
+                    .max_w(620.0)
+                    .child(settings_content(s, t, dark, accent, k)),
+            ),
     };
-
-    let scrollable_main = col()
-        .key("content")
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .h_full()
-        .scroll(ScrollSpec::default())
-        .px(24.0)
-        .py(20.0)
-        .child(main_area);
 
     row()
         .key("desktop-shell")
@@ -964,7 +1667,7 @@ fn desktop_layout(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) 
         .min_h(0.0)
         .child(desktop_sidebar(s, t, accent, k))
         .child(el().w(1.0).h_full().fill(t.separator))
-        .child(scrollable_main)
+        .child(content_pane)
 }
 
 fn mobile_layout(
@@ -1007,7 +1710,12 @@ fn mobile_layout(
         .as_tabs()
         .width(None)
         .on_pick(|s: &mut State, idx: usize, _: &mut Tx| {
-            s.tab = ActiveTab::from_index(idx);
+            let next = ActiveTab::from_index(idx);
+            if next == ActiveTab::Documents {
+                s.open_documents_tab();
+            } else {
+                s.tab = next;
+            }
         })
         .build(k);
 
@@ -1021,6 +1729,18 @@ fn mobile_layout(
             .child(metadata_card(s, t, accent, k, false))
             .child(send_action_row(s, k))
             .child(status_card(s, t)),
+        ActiveTab::Documents => {
+            if s.selected_doc_id.is_some() {
+                doc_detail_pane(s, t, k, true)
+            } else {
+                col()
+                    .key("docs-tab")
+                    .w_full()
+                    .gap(12.0)
+                    .child(docs_toolbar(s, t, k, true))
+                    .child(doc_list_column(s, t, accent, k))
+            }
+        }
         ActiveTab::Settings => settings_content(s, t, dark, accent, k),
     };
 

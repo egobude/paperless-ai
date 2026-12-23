@@ -8,14 +8,173 @@ use rune::{App, AppSpec, ColorScheme, FileHandle, Key, KeyEvent, Tx};
 use rune::{MenuItem, Shortcut, Titlebar, WindowPlacement};
 use rune_notify::Identity;
 
+use crate::api::{DocumentDetail, DocumentItem, MetadataCatalog, NamedItem};
 use crate::state::{
     APP_ID, APP_NAME, ActiveTab, ConnectionBanner, QueueStatus, State, load_placement,
 };
 use crate::view;
 
+const DEMO_DOC_THUMB_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="420" viewBox="0 0 320 420">
+  <rect width="320" height="420" rx="10" fill="#f8fafc"/>
+  <rect x="24" y="24" width="120" height="18" rx="4" fill="#16a34a"/>
+  <rect x="216" y="26" width="80" height="12" rx="3" fill="#cbd5e1"/>
+  <rect x="24" y="64" width="272" height="14" rx="3" fill="#1e293b"/>
+  <rect x="24" y="90" width="210" height="10" rx="3" fill="#64748b"/>
+  <rect x="24" y="122" width="272" height="1" fill="#e2e8f0"/>
+  <rect x="24" y="140" width="250" height="9" rx="3" fill="#94a3b8"/>
+  <rect x="24" y="158" width="268" height="9" rx="3" fill="#94a3b8"/>
+  <rect x="24" y="176" width="220" height="9" rx="3" fill="#94a3b8"/>
+  <rect x="24" y="212" width="272" height="72" rx="8" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <rect x="40" y="228" width="120" height="10" rx="3" fill="#334155"/>
+  <rect x="200" y="228" width="80" height="10" rx="3" fill="#16a34a"/>
+  <rect x="40" y="250" width="150" height="9" rx="3" fill="#64748b"/>
+  <rect x="24" y="308" width="260" height="9" rx="3" fill="#94a3b8"/>
+  <rect x="24" y="326" width="230" height="9" rx="3" fill="#94a3b8"/>
+  <rect x="24" y="344" width="190" height="9" rx="3" fill="#94a3b8"/>
+</svg>"##;
+
+fn populate_demo_documents(s: &mut State, select_first: bool) {
+    s.tab = ActiveTab::Documents;
+    s.appearance = ColorScheme::Dark;
+    s.accent_idx = 4;
+    s.server_url = rune::TextEdit::new("http://192.168.178.67:30226");
+    s.api_key = rune::TextEdit::new("pai_demo_key_12345");
+    s.connection = ConnectionBanner::Connected {
+        version: "4.6.0".into(),
+        authenticated: true,
+        archive_mode: "builtin".into(),
+    };
+
+    let mut meta = MetadataCatalog::default();
+    meta.tags.insert(
+        1,
+        NamedItem {
+            id: 1,
+            name: "Steuer".into(),
+            color: Some("#2ea043".into()),
+        },
+    );
+    meta.tags.insert(
+        2,
+        NamedItem {
+            id: 2,
+            name: "Energie".into(),
+            color: Some("#d29922".into()),
+        },
+    );
+    meta.tags.insert(
+        3,
+        NamedItem {
+            id: 3,
+            name: "Garantie".into(),
+            color: Some("#388bfd".into()),
+        },
+    );
+    meta.correspondents.insert(
+        10,
+        NamedItem {
+            id: 10,
+            name: "Stadtwerke Münster".into(),
+            color: None,
+        },
+    );
+    meta.correspondents.insert(
+        11,
+        NamedItem {
+            id: 11,
+            name: "Finanzamt".into(),
+            color: None,
+        },
+    );
+    meta.document_types.insert(
+        20,
+        NamedItem {
+            id: 20,
+            name: "Rechnung".into(),
+            color: None,
+        },
+    );
+    meta.document_types.insert(
+        21,
+        NamedItem {
+            id: 21,
+            name: "Bescheid".into(),
+            color: None,
+        },
+    );
+    s.metadata = meta;
+    s.metadata_loaded = true;
+
+    let doc1 = DocumentItem {
+        id: 128,
+        title: "Stromrechnung Jahresabrechnung 2026".into(),
+        created: Some("2026-03-14".into()),
+        added: Some("2026-03-15".into()),
+        modified: Some("2026-03-15".into()),
+        correspondent: Some(10),
+        document_type: Some(20),
+        tags: vec![1, 2],
+        original_file_name: Some("Stromrechnung_2026.pdf".into()),
+        mime_type: Some("application/pdf".into()),
+        page_count: Some(2),
+        status: Some("processed".into()),
+        snippet: None,
+    };
+    let doc2 = DocumentItem {
+        id: 127,
+        title: "Einkommensteuerbescheid 2025".into(),
+        created: Some("2026-02-28".into()),
+        added: Some("2026-03-01".into()),
+        modified: Some("2026-03-01".into()),
+        correspondent: Some(11),
+        document_type: Some(21),
+        tags: vec![1],
+        original_file_name: Some("Steuerbescheid_2025.pdf".into()),
+        mime_type: Some("application/pdf".into()),
+        page_count: Some(4),
+        status: Some("processed".into()),
+        snippet: None,
+    };
+    let doc3 = DocumentItem {
+        id: 126,
+        title: "Quittung Kaffeevollautomat".into(),
+        created: Some("2026-01-19".into()),
+        added: Some("2026-01-20".into()),
+        modified: Some("2026-01-20".into()),
+        correspondent: None,
+        document_type: Some(20),
+        tags: vec![3],
+        original_file_name: Some("Quittung_Scan.jpg".into()),
+        mime_type: Some("image/jpeg".into()),
+        page_count: Some(1),
+        status: Some("processed".into()),
+        snippet: None,
+    };
+
+    s.documents = vec![doc1.clone(), doc2, doc3];
+    s.docs_total = Some(3);
+    s.docs_loaded_once = true;
+
+    let thumb = s.cache_thumbnail_bytes(128, DEMO_DOC_THUMB_SVG.to_vec());
+    let _ = thumb.wait();
+
+    if select_first {
+        s.selected_doc_id = Some(128);
+        s.selected_detail = Some(DocumentDetail {
+            item: doc1,
+            content: "Stadtwerke Münster GmbH\nJahresabrechnung Strom 01.01.2025 – 31.12.2025\n\nVerbrauch: 2.840 kWh\nAbschlagszahlungen: 960,00 EUR\nGuthaben: 42,80 EUR\n\nDas Guthaben wird bis zum 31.03.2026 auf Ihr hinterlegtes Konto erstattet.".into(),
+            url: "/documents/128".into(),
+            has_archive: true,
+            note_count: Some(0),
+        });
+    }
+}
+
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Command('o') => view::pick_documents(tx),
+        Key::Command('d') => s.open_documents_tab(),
+        Key::Command('r') if s.tab == ActiveTab::Documents => s.load_documents(false),
         Key::Command('q') => tx.quit(),
         Key::Command('m') => tx.minimize(),
         Key::Function(11) => tx.toggle_full_screen(),
@@ -55,6 +214,23 @@ fn desktop_menu_items() -> Vec<MenuItem<State>> {
         })
         .id("file-send")
         .menu("Datei"),
+        with_shortcut(
+            MenuItem::new("Dokumente anzeigen", |s: &mut State, _: &mut Tx| {
+                s.open_documents_tab();
+            })
+            .id("file-docs")
+            .menu("Datei"),
+            "mod+d",
+        ),
+        with_shortcut(
+            MenuItem::new("Dokumente aktualisieren", |s: &mut State, _: &mut Tx| {
+                s.tab = ActiveTab::Documents;
+                s.load_documents(false);
+            })
+            .id("file-docs-refresh")
+            .menu("Datei"),
+            "mod+r",
+        ),
         MenuItem::separator().menu("Datei"),
         with_shortcut(
             MenuItem::new("Einstellungen", |s: &mut State, _: &mut Tx| {
@@ -128,9 +304,12 @@ pub fn start() {
 
     let spec = AppSpec::<State> {
         min_size,
+        setup: Some(|s: &mut State, waker| s.set_waker(waker)),
         on_key: Some(on_key),
         scenes: &[
             ("default", |_| {}),
+            ("docs-dark", |s| populate_demo_documents(s, true)),
+            ("docs-list", |s| populate_demo_documents(s, false)),
             ("send-ready", |s| {
                 s.appearance = ColorScheme::Dark;
                 s.accent_idx = 4;
@@ -270,6 +449,57 @@ mod tests {
         assert_eq!(s.pending_count(), 0);
         assert_eq!(s.finished_count(), 1);
         assert_eq!(s.recent_uploads.len(), 1);
+    }
+
+    #[test]
+    fn desktop_documents_tab_lists_and_selects_document() {
+        let mut initial = State::default();
+        populate_demo_documents(&mut initial, false);
+        let mut rt = Runtime::new(initial, view::view, (980.0, 680.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("docs-toolbar").is_some());
+        assert!(rt.find("doc-item-128").is_some());
+        assert!(rt.find("doc-item-127").is_some());
+
+        let (x, y) = rt.find("doc-item-127").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.selected_doc_id, Some(127));
+        assert!(rt.find("doc-open-btn").is_some());
+        assert!(rt.find("doc-save-btn").is_some());
+        assert!(rt.find("doc-web-btn").is_some());
+        assert!(rt.find("doc-ocr-card").is_some());
+    }
+
+    #[test]
+    fn mobile_documents_tab_navigates_list_to_detail_and_back() {
+        let mut initial = State::default();
+        populate_demo_documents(&mut initial, false);
+        let mut rt = Runtime::new(initial, view::view, (390.0, 844.0), Env::new(true, 3.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("doc-item-128").is_some());
+        assert!(rt.find("doc-back-btn").is_none());
+
+        let (x, y) = rt.find("doc-item-128").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.selected_doc_id, Some(128));
+        assert!(rt.find("doc-back-btn").is_some());
+        assert!(rt.find("doc-open-btn").is_some());
+
+        let (bx, by) = rt.find("doc-back-btn").unwrap();
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.selected_doc_id, None);
+        assert!(rt.find("doc-item-128").is_some());
     }
 
     #[test]

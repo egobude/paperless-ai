@@ -1,16 +1,25 @@
 //! Shared application state for Paperless-AI Mobile & Desktop:
 //! upload queue, persistent preferences, secure API-key storage, and upload worker.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::credentials::Credentials;
 use rune::prefs::Prefs;
-use rune::{AppHandle, ColorScheme, FileHandle, TextEdit, Tx, WindowPlacement};
+use rune::{
+    AppHandle, ColorScheme, FileDialogOptions, FileHandle, Image, ImageCache, TextEdit, Tx, Waker,
+    WindowPlacement,
+};
+#[cfg(target_os = "android")]
+use rune::Share;
 use rune_notify::Notification;
 
-use crate::api::{self, ServerConfig, UploadFile, UploadItemResult, UploadOptions};
+use crate::api::{
+    self, DocumentDetail, DocumentItem, MetadataCatalog, ServerConfig, UploadFile,
+    UploadItemResult, UploadOptions,
+};
 
 pub const APP_ID: &str = "dev.rune.paperless_ai";
 pub const APP_NAME: &str = "Paperless-AI";
@@ -21,6 +30,9 @@ pub const NOTIFY_GROUP: &str = "paperless-uploads";
 pub const ACCENT_LABELS: [&str; 6] = [
     "Blau", "Violett", "Pink", "Amber", "Grün", "Graphit",
 ];
+
+pub const DOC_SORT_LABELS: [&str; 3] = ["Neueste", "Datum", "Titel"];
+pub const DOC_SORT_KEYS: [&str; 3] = ["-added", "-created", "title"];
 
 const KEY_SERVER_URL: &str = "server.url";
 const KEY_API_KEY_FALLBACK: &str = "server.api_key_fallback";
@@ -58,22 +70,25 @@ pub fn load_placement(prefs: &Prefs) -> Option<WindowPlacement> {
 pub enum ActiveTab {
     #[default]
     Send,
+    Documents,
     Settings,
 }
 
 impl ActiveTab {
-    pub const LABELS: [&'static str; 2] = ["Senden", "Einstellungen"];
+    pub const LABELS: [&'static str; 3] = ["Senden", "Dokumente", "Einstellungen"];
 
     pub fn as_index(self) -> usize {
         match self {
             Self::Send => 0,
-            Self::Settings => 1,
+            Self::Documents => 1,
+            Self::Settings => 2,
         }
     }
 
     pub fn from_index(idx: usize) -> Self {
         match idx {
-            1 => Self::Settings,
+            1 => Self::Documents,
+            2 => Self::Settings,
             _ => Self::Send,
         }
     }
@@ -180,6 +195,30 @@ pub struct State {
     pub status_message: String,
     pub recent_uploads: Vec<String>,
 
+    // Document archive browser & viewer
+    pub doc_search: TextEdit,
+    pub doc_sort_idx: usize,
+    pub metadata: MetadataCatalog,
+    pub metadata_loaded: bool,
+    pub documents: Vec<DocumentItem>,
+    pub docs_total: Option<u64>,
+    pub docs_next_cursor: Option<String>,
+    pub docs_loading: bool,
+    pub docs_loading_more: bool,
+    pub docs_loaded_once: bool,
+    pub docs_dirty: bool,
+    pub docs_error: Option<String>,
+    pub selected_doc_id: Option<u64>,
+    pub selected_detail: Option<DocumentDetail>,
+    pub detail_loading: bool,
+    pub detail_error: Option<String>,
+    pub file_action_busy: bool,
+    pub file_action_status: Option<String>,
+    pub image_cache: Option<ImageCache>,
+    pub thumbnails: HashMap<u64, Image>,
+    pub thumb_in_flight: HashSet<u64>,
+    pub thumb_failed: HashSet<u64>,
+
     // Runtime handles
     pub prefs: Arc<Mutex<Prefs>>,
     pub app_handle: Option<AppHandle<State>>,
@@ -250,10 +289,465 @@ impl State {
                 "Bitte in den Einstellungen Server-URL und API-Key hinterlegen.".to_string()
             },
             recent_uploads: Vec::new(),
+            doc_search: TextEdit::new(""),
+            doc_sort_idx: 0,
+            metadata: MetadataCatalog::default(),
+            metadata_loaded: false,
+            documents: Vec::new(),
+            docs_total: None,
+            docs_next_cursor: None,
+            docs_loading: false,
+            docs_loading_more: false,
+            docs_loaded_once: false,
+            docs_dirty: false,
+            docs_error: None,
+            selected_doc_id: None,
+            selected_detail: None,
+            detail_loading: false,
+            detail_error: None,
+            file_action_busy: false,
+            file_action_status: None,
+            image_cache: None,
+            thumbnails: HashMap::new(),
+            thumb_in_flight: HashSet::new(),
+            thumb_failed: HashSet::new(),
             prefs,
             app_handle: None,
             use_system_credentials,
         }
+    }
+
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.image_cache = Some(ImageCache::new(waker));
+    }
+
+    fn ensure_image_cache(&mut self) -> &ImageCache {
+        self.image_cache
+            .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})))
+    }
+
+    pub fn cache_thumbnail_bytes(&mut self, doc_id: u64, bytes: Vec<u8>) -> Image {
+        let img = self.ensure_image_cache().load(Arc::<[u8]>::from(bytes));
+        self.thumbnails.insert(doc_id, img.clone());
+        self.thumb_in_flight.remove(&doc_id);
+        self.thumb_failed.remove(&doc_id);
+        img
+    }
+
+    pub fn open_documents_tab(&mut self) {
+        self.tab = ActiveTab::Documents;
+        if self.is_configured() && (!self.docs_loaded_once || self.docs_dirty) && !self.docs_loading
+        {
+            self.load_documents(false);
+        }
+    }
+
+    pub fn set_doc_sort(&mut self, idx: usize) {
+        let clamped = idx % DOC_SORT_KEYS.len();
+        if self.doc_sort_idx == clamped {
+            return;
+        }
+        self.doc_sort_idx = clamped;
+        if self.is_configured() {
+            self.load_documents(false);
+        }
+    }
+
+    pub fn clear_doc_search(&mut self) {
+        if self.doc_search.text.is_empty() {
+            return;
+        }
+        self.doc_search = TextEdit::new("");
+        if self.is_configured() {
+            self.load_documents(false);
+        }
+    }
+
+    pub fn load_documents(&mut self, append: bool) {
+        if self.docs_loading || (append && self.docs_loading_more) {
+            return;
+        }
+        let cfg = self.server_config();
+        if let Err(err) = cfg.normalized_base_url() {
+            self.docs_error = Some(err);
+            return;
+        }
+        if cfg.api_key.is_empty() {
+            self.docs_error = Some(
+                "Bitte zuerst den Paperless-AI API-Key in den Einstellungen hinterlegen."
+                    .to_string(),
+            );
+            return;
+        }
+
+        let cursor = if append {
+            match self.docs_next_cursor.clone() {
+                Some(c) => Some(c),
+                None => return,
+            }
+        } else {
+            None
+        };
+
+        let Some(handle) = self.app_handle.clone() else {
+            self.docs_loaded_once = true;
+            self.docs_dirty = false;
+            self.docs_error = None;
+            return;
+        };
+
+        let query = self.doc_search.text.trim().to_string();
+        let sort_key = DOC_SORT_KEYS[self.doc_sort_idx % DOC_SORT_KEYS.len()].to_string();
+        let need_metadata = !self.metadata_loaded || !append;
+
+        if append {
+            self.docs_loading_more = true;
+        } else {
+            self.docs_loading = true;
+            self.docs_error = None;
+        }
+
+        if let Err(err) = rune::task::spawn("paperless-docs-list", move || {
+            let meta_res = if need_metadata {
+                api::fetch_metadata(&cfg).ok()
+            } else {
+                None
+            };
+            let list_res = api::list_documents(&cfg, &query, &sort_key, cursor.as_deref(), 25);
+
+            handle.update(move |s: &mut State, _: &mut Tx| {
+                s.docs_loading = false;
+                s.docs_loading_more = false;
+                if let Some(meta) = meta_res {
+                    s.metadata = meta;
+                    s.metadata_loaded = true;
+                }
+                match list_res {
+                    Ok(page) => {
+                        s.docs_loaded_once = true;
+                        s.docs_dirty = false;
+                        s.docs_error = None;
+                        s.docs_total = page.count;
+                        s.docs_next_cursor = page.next_cursor;
+
+                        let new_ids: Vec<u64> = page.results.iter().map(|d| d.id).collect();
+                        if append {
+                            for doc in page.results {
+                                if !s.documents.iter().any(|existing| existing.id == doc.id) {
+                                    s.documents.push(doc);
+                                }
+                            }
+                        } else {
+                            s.documents = page.results;
+                            // Refresh selected document if still present, or auto-select first on desktop.
+                            if let Some(sel) = s.selected_doc_id
+                                && !s.documents.iter().any(|d| d.id == sel)
+                            {
+                                s.selected_doc_id = None;
+                                s.selected_detail = None;
+                            }
+                            if !cfg!(target_os = "android")
+                                && s.selected_doc_id.is_none()
+                                && let Some(first_id) = s.documents.first().map(|d| d.id)
+                            {
+                                s.select_document(first_id);
+                            }
+                        }
+                        s.fetch_thumbnails_for(new_ids);
+                    }
+                    Err(err) => {
+                        s.docs_error = Some(err);
+                    }
+                }
+            });
+        }) {
+            self.docs_loading = false;
+            self.docs_loading_more = false;
+            self.docs_error = Some(format!("Task-Fehler: {err}"));
+        }
+    }
+
+    pub fn select_document(&mut self, id: u64) {
+        self.selected_doc_id = Some(id);
+        self.detail_error = None;
+        self.file_action_status = None;
+
+        if self
+            .selected_detail
+            .as_ref()
+            .is_some_and(|detail| detail.item.id == id)
+        {
+            self.fetch_thumbnails_for(vec![id]);
+            return;
+        }
+
+        let cfg = self.server_config();
+        let Some(handle) = self.app_handle.clone() else {
+            if let Some(doc) = self.documents.iter().find(|d| d.id == id).cloned() {
+                self.selected_detail = Some(DocumentDetail {
+                    url: format!("/documents/{id}"),
+                    item: doc,
+                    content: "Vorschautext (Headless-Modus).".to_string(),
+                    has_archive: true,
+                    note_count: None,
+                });
+            }
+            return;
+        };
+
+        self.detail_loading = true;
+        self.fetch_thumbnails_for(vec![id]);
+
+        if let Err(err) = rune::task::spawn("paperless-doc-detail", move || {
+            let res = api::fetch_document_detail(&cfg, id);
+            handle.update(move |s: &mut State, _: &mut Tx| {
+                if s.selected_doc_id != Some(id) {
+                    return;
+                }
+                s.detail_loading = false;
+                match res {
+                    Ok(detail) => {
+                        s.detail_error = None;
+                        s.selected_detail = Some(detail);
+                    }
+                    Err(err) => {
+                        s.detail_error = Some(err);
+                    }
+                }
+            });
+        }) {
+            self.detail_loading = false;
+            self.detail_error = Some(format!("Detail-Task fehlgeschlagen: {err}"));
+        }
+    }
+
+    pub fn fetch_thumbnails_for(&mut self, ids: Vec<u64>) {
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let cfg = self.server_config();
+        if cfg.normalized_base_url().is_err() || cfg.api_key.trim().is_empty() {
+            return;
+        }
+
+        let pending: Vec<u64> = ids
+            .into_iter()
+            .filter(|id| {
+                !self.thumbnails.contains_key(id)
+                    && !self.thumb_in_flight.contains(id)
+                    && !self.thumb_failed.contains(id)
+            })
+            .take(25)
+            .collect();
+
+        if pending.is_empty() {
+            return;
+        }
+        for &id in &pending {
+            self.thumb_in_flight.insert(id);
+        }
+
+        let _ = rune::task::spawn("paperless-thumbs", move || {
+            for id in pending {
+                match api::fetch_thumbnail(&cfg, id) {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        handle.update(move |s: &mut State, _: &mut Tx| {
+                            s.cache_thumbnail_bytes(id, bytes);
+                        });
+                    }
+                    _ => {
+                        handle.update(move |s: &mut State, _: &mut Tx| {
+                            s.thumb_in_flight.remove(&id);
+                            s.thumb_failed.insert(id);
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn selected_document_item(&self) -> Option<&DocumentItem> {
+        let id = self.selected_doc_id?;
+        if let Some(detail) = &self.selected_detail
+            && detail.item.id == id
+        {
+            return Some(&detail.item);
+        }
+        self.documents.iter().find(|d| d.id == id)
+    }
+
+    pub fn open_selected_in_browser(&mut self, tx: &mut Tx) {
+        let Some(id) = self.selected_doc_id else {
+            return;
+        };
+        let detail_url = self
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.item.id == id)
+            .map(|d| d.url.as_str())
+            .unwrap_or("");
+        match api::document_web_url(&self.server_config(), detail_url, id) {
+            Ok(url) => match tx.open_url(&url) {
+                Ok(()) => {
+                    self.file_action_status = Some(format!("Im Browser geöffnet: {url}"));
+                }
+                Err(err) => {
+                    self.file_action_status =
+                        Some(format!("Browser konnte nicht geöffnet werden: {err}"));
+                }
+            },
+            Err(err) => self.file_action_status = Some(err),
+        }
+    }
+
+    pub fn open_selected_document_file(&mut self) {
+        if self.file_action_busy {
+            return;
+        }
+        let Some(id) = self.selected_doc_id else {
+            return;
+        };
+        let fallback_name = self
+            .selected_document_item()
+            .and_then(|d| d.original_file_name.clone());
+        let cfg = self.server_config();
+        let Some(handle) = self.app_handle.clone() else {
+            self.file_action_status = Some(format!("Dokument #{id} geöffnet (Headless)."));
+            return;
+        };
+
+        self.file_action_busy = true;
+        self.file_action_status = Some("Lade Dokumentdatei herunter…".to_string());
+
+        if let Err(err) = rune::task::spawn("paperless-doc-open", move || {
+            let res = api::download_document_file(&cfg, id, false, fallback_name.as_deref())
+                .and_then(|file| {
+                    let dir = std::env::temp_dir().join("paperless-ai-preview");
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|e| format!("Temporärordner nicht beschreibbar: {e}"))?;
+                    let safe_name = sanitize_filename(&file.filename, id);
+                    let path = dir.join(format!("doc-{id}-{safe_name}"));
+                    std::fs::write(&path, &file.bytes)
+                        .map_err(|e| format!("Datei konnte nicht gespeichert werden: {e}"))?;
+                    Ok((path, file.filename))
+                });
+
+            match res {
+                Ok((path, filename)) => {
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let open_res = open_path_with_os(&path);
+                        handle.update(move |s: &mut State, _: &mut Tx| {
+                            s.file_action_busy = false;
+                            match open_res {
+                                Ok(()) => {
+                                    s.file_action_status =
+                                        Some(format!("Geöffnet: {filename}"));
+                                }
+                                Err(err) => {
+                                    s.file_action_status = Some(format!(
+                                        "Gespeichert unter {}, aber Viewer-Start fehlgeschlagen: {err}",
+                                        path.display()
+                                    ));
+                                }
+                            }
+                        });
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        handle.update(move |s: &mut State, tx: &mut Tx| {
+                            s.file_action_busy = false;
+                            let share = Share::new().title(filename.clone()).file(path);
+                            tx.share(share, "doc-open-btn", |s: &mut State, res, _| match res {
+                                Ok(_) => {
+                                    s.file_action_status =
+                                        Some("Datei an System-Viewer übergeben.".to_string());
+                                }
+                                Err(err) => {
+                                    s.file_action_status =
+                                        Some(format!("Teilen/Öffnen fehlgeschlagen: {err}"));
+                                }
+                            });
+                        });
+                    }
+                }
+                Err(err) => {
+                    handle.update(move |s: &mut State, _: &mut Tx| {
+                        s.file_action_busy = false;
+                        s.file_action_status = Some(err);
+                    });
+                }
+            }
+        }) {
+            self.file_action_busy = false;
+            self.file_action_status = Some(format!("Download-Task fehlgeschlagen: {err}"));
+        }
+    }
+
+    pub fn save_selected_document_file(&mut self, tx: &mut Tx) {
+        if self.file_action_busy {
+            return;
+        }
+        let Some(id) = self.selected_doc_id else {
+            return;
+        };
+        let suggested = self
+            .selected_document_item()
+            .and_then(|d| d.original_file_name.clone())
+            .unwrap_or_else(|| format!("paperless-dokument-{id}.pdf"));
+
+        let options = FileDialogOptions {
+            title: "Dokument speichern unter".into(),
+            file_name: Some(suggested.clone()),
+            ..FileDialogOptions::default()
+        };
+
+        tx.pick_save_file(options, move |s: &mut State, result, _: &mut Tx| {
+            let dest = match result {
+                Ok(Some(handle)) => handle,
+                Ok(None) => {
+                    s.file_action_status = Some("Speichern abgebrochen.".to_string());
+                    return;
+                }
+                Err(err) => {
+                    s.file_action_status =
+                        Some(format!("Speichern-Dialog nicht verfügbar: {err}"));
+                    return;
+                }
+            };
+
+            let cfg = s.server_config();
+            let Some(app_handle) = s.app_handle.clone() else {
+                s.file_action_status = Some(format!("Gespeichert: {} (Headless).", dest.name()));
+                return;
+            };
+
+            s.file_action_busy = true;
+            s.file_action_status = Some(format!("Lade {} herunter…", dest.name()));
+            let dest_name = dest.name().to_string();
+
+            if let Err(err) = rune::task::spawn("paperless-doc-save", move || {
+                let res = api::download_document_file(&cfg, id, false, Some(&suggested))
+                    .and_then(|file| {
+                        dest.write_bytes(&file.bytes)
+                            .map_err(|e| format!("Schreiben fehlgeschlagen: {e}"))
+                    });
+                app_handle.update(move |s: &mut State, _: &mut Tx| {
+                    s.file_action_busy = false;
+                    match res {
+                        Ok(()) => {
+                            s.file_action_status = Some(format!("Gespeichert: {dest_name}"));
+                        }
+                        Err(err) => {
+                            s.file_action_status = Some(err);
+                        }
+                    }
+                });
+            }) {
+                s.file_action_busy = false;
+                s.file_action_status = Some(format!("Download-Task fehlgeschlagen: {err}"));
+            }
+        });
     }
 
     pub fn is_configured(&self) -> bool {
@@ -564,6 +1058,9 @@ impl State {
 
             handle.update(move |s: &mut State, _: &mut Tx| {
                 s.uploading = false;
+                if ok_count > 0 {
+                    s.docs_dirty = true;
+                }
                 s.status_message = summary;
             });
         }) {
@@ -624,5 +1121,53 @@ fn non_empty(s: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+fn sanitize_filename(name: &str, id: u64) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        format!("document-{id}.pdf")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn open_path_with_os(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }

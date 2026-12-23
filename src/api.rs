@@ -1,9 +1,13 @@
-//! Paperless-AI Standalone REST API client (`POST /api/documents/upload`,
-//! `GET /health`, `GET /api/session`).
+//! Paperless-AI Standalone REST API client:
+//! - `GET /health`, `GET /api/session`
+//! - `POST /api/documents/upload`
+//! - `GET /api/metadata`, `GET /api/documents`, `GET /api/documents/:id`
+//! - `GET /api/documents/:id/thumb`, `GET /api/documents/:id/file`
 //!
-//! Uses pure-Rust `ureq` + `rustls` so HTTP and HTTPS uploads work identically
+//! Uses pure-Rust `ureq` + `rustls` so HTTP and HTTPS work identically
 //! on Linux, Windows, macOS, and Android without native OpenSSL dependencies.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use rune_json::Value;
@@ -68,14 +72,112 @@ pub struct ConnectionStatus {
     pub username: Option<String>,
 }
 
-fn build_agent(timeout_secs: u64) -> ureq::Agent {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedItem {
+    pub id: u64,
+    pub name: String,
+    pub color: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetadataCatalog {
+    pub tags: HashMap<u64, NamedItem>,
+    pub correspondents: HashMap<u64, NamedItem>,
+    pub document_types: HashMap<u64, NamedItem>,
+}
+
+impl MetadataCatalog {
+    pub fn tag_name(&self, id: u64) -> String {
+        self.tags
+            .get(&id)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| format!("#{id}"))
+    }
+
+    pub fn correspondent_name(&self, id: u64) -> String {
+        self.correspondents
+            .get(&id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("#{id}"))
+    }
+
+    pub fn document_type_name(&self, id: u64) -> String {
+        self.document_types
+            .get(&id)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| format!("#{id}"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentItem {
+    pub id: u64,
+    pub title: String,
+    pub created: Option<String>,
+    pub added: Option<String>,
+    pub modified: Option<String>,
+    pub correspondent: Option<u64>,
+    pub document_type: Option<u64>,
+    pub tags: Vec<u64>,
+    pub original_file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub page_count: Option<u64>,
+    pub status: Option<String>,
+    pub snippet: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocumentPage {
+    pub count: Option<u64>,
+    pub results: Vec<DocumentItem>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentDetail {
+    pub item: DocumentItem,
+    pub content: String,
+    pub url: String,
+    pub has_archive: bool,
+    pub note_count: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DownloadedFile {
+    pub filename: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+fn is_private_or_loopback(base_url: &str) -> bool {
+    let rest = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))
+        .unwrap_or(base_url);
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host.starts_with("127.")
+        || host.starts_with("192.168.")
+        || host.starts_with("10.")
+        || host.ends_with(".local")
+}
+
+fn build_agent(base_url: &str, timeout_secs: u64) -> ureq::Agent {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    ureq::Agent::config_builder()
+    let mut builder = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
-        .http_status_as_error(false)
-        .build()
-        .into()
+        .http_status_as_error(false);
+    if is_private_or_loopback(base_url) {
+        builder = builder.proxy(None);
+    }
+    builder.build().into()
 }
 
 /// Guesses a sensible MIME type when the OS picker did not supply one.
@@ -197,7 +299,7 @@ pub fn build_multipart_body(
 /// Checks reachability (`/health`) and API-key authentication (`/api/session`).
 pub fn test_connection(cfg: &ServerConfig) -> Result<ConnectionStatus, String> {
     let base = cfg.normalized_base_url()?;
-    let agent = build_agent(15);
+    let agent = build_agent(&base, 15);
 
     let health_url = format!("{base}/health");
     let mut health_res = agent
@@ -296,7 +398,7 @@ pub fn upload_document(
     let fallback_name = file.filename.clone();
     let payload = build_multipart_body(&boundary, &[file], opts);
 
-    let agent = build_agent(120);
+    let agent = build_agent(&base, 120);
     let mut res = agent
         .post(&endpoint)
         .header("x-api-key", key)
@@ -361,6 +463,365 @@ pub fn parse_upload_response(raw: &str, fallback_filename: &str) -> Result<Uploa
         document_id,
         reason,
     })
+}
+
+pub fn encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push_str("%20");
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn require_api_key(cfg: &ServerConfig) -> Result<&str, String> {
+    let key = cfg.api_key.trim();
+    if key.is_empty() {
+        return Err(
+            "Bitte zuerst einen Paperless-AI API-Key in den Einstellungen hinterlegen.".to_string(),
+        );
+    }
+    Ok(key)
+}
+
+fn parse_named_items(arr: Option<&[Value]>) -> HashMap<u64, NamedItem> {
+    let mut map = HashMap::new();
+    let Some(items) = arr else {
+        return map;
+    };
+    for v in items {
+        let Some(id) = v.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(name) = v.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let color = v
+            .get("color")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        map.insert(
+            id,
+            NamedItem {
+                id,
+                name: name.to_string(),
+                color,
+            },
+        );
+    }
+    map
+}
+
+fn parse_str_opt(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_document_item(v: &Value) -> Option<DocumentItem> {
+    let id = v.get("id").and_then(Value::as_u64)?;
+    let title = parse_str_opt(v, "title").unwrap_or_else(|| format!("Dokument #{id}"));
+    let tags = v
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+
+    Some(DocumentItem {
+        id,
+        title,
+        created: parse_str_opt(v, "created"),
+        added: parse_str_opt(v, "added"),
+        modified: parse_str_opt(v, "modified"),
+        correspondent: v.get("correspondent").and_then(Value::as_u64),
+        document_type: v.get("document_type").and_then(Value::as_u64),
+        tags,
+        original_file_name: parse_str_opt(v, "original_file_name"),
+        mime_type: parse_str_opt(v, "mime_type"),
+        page_count: v.get("page_count").and_then(Value::as_u64),
+        status: parse_str_opt(v, "status"),
+        snippet: parse_str_opt(v, "snippet"),
+    })
+}
+
+pub fn parse_metadata_response(raw: &str) -> Result<MetadataCatalog, String> {
+    let parsed = rune_json::parse_owned(raw)
+        .map_err(|e| format!("Ungültige JSON-Antwort von /api/metadata: {e}"))?;
+    Ok(MetadataCatalog {
+        tags: parse_named_items(parsed.get("tags").and_then(Value::as_array)),
+        correspondents: parse_named_items(parsed.get("correspondents").and_then(Value::as_array)),
+        document_types: parse_named_items(parsed.get("documentTypes").and_then(Value::as_array)),
+    })
+}
+
+pub fn parse_document_list_response(raw: &str) -> Result<DocumentPage, String> {
+    let parsed = rune_json::parse_owned(raw)
+        .map_err(|e| format!("Ungültige JSON-Antwort von /api/documents: {e}"))?;
+    let count = parsed.get("count").and_then(Value::as_u64);
+    let next_cursor = parse_str_opt(&parsed, "nextCursor");
+    let results = parsed
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_document_item).collect())
+        .unwrap_or_default();
+    Ok(DocumentPage {
+        count,
+        results,
+        next_cursor,
+    })
+}
+
+pub fn parse_document_detail_response(raw: &str) -> Result<DocumentDetail, String> {
+    let parsed = rune_json::parse_owned(raw)
+        .map_err(|e| format!("Ungültige JSON-Antwort von /api/documents/:id: {e}"))?;
+    let item = parse_document_item(&parsed)
+        .ok_or_else(|| "Dokument-Antwort enthält keine gültige Dokument-ID.".to_string())?;
+    let content = parsed
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let url = parse_str_opt(&parsed, "url").unwrap_or_else(|| format!("/documents/{}", item.id));
+    let has_archive = matches!(parsed.get("has_archive"), Some(Value::Bool(true)));
+    let note_count = parsed.get("note_count").and_then(Value::as_u64);
+    Ok(DocumentDetail {
+        item,
+        content,
+        url,
+        has_archive,
+        note_count,
+    })
+}
+
+/// Fetches tag, correspondent, and document-type catalogs (`GET /api/metadata`).
+pub fn fetch_metadata(cfg: &ServerConfig) -> Result<MetadataCatalog, String> {
+    let base = cfg.normalized_base_url()?;
+    let key = require_api_key(cfg)?;
+    let url = format!("{base}/api/metadata");
+    let agent = build_agent(&base, 20);
+    let mut res = agent
+        .get(&url)
+        .header("x-api-key", key)
+        .header("Accept", "application/json")
+        .call()
+        .map_err(|e| format!("Metadaten konnten nicht geladen werden: {e}"))?;
+
+    let status = res.status().as_u16();
+    let body = res.body_mut().read_to_string().unwrap_or_default();
+    if status == 401 || status == 403 {
+        return Err("API-Key abgelehnt (HTTP 401/403).".to_string());
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("Metadaten-Fehler (HTTP {status}): {body}"));
+    }
+    parse_metadata_response(&body)
+}
+
+/// Lists documents from Paperless-AI (`GET /api/documents`).
+pub fn list_documents(
+    cfg: &ServerConfig,
+    query: &str,
+    sort: &str,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<DocumentPage, String> {
+    let base = cfg.normalized_base_url()?;
+    let key = require_api_key(cfg)?;
+
+    let mut params = vec![
+        format!("limit={}", limit.clamp(1, 100)),
+        format!("sort={}", encode_query_component(sort)),
+        "count=true".to_string(),
+    ];
+    let q = query.trim();
+    if !q.is_empty() {
+        params.push(format!("q={}", encode_query_component(q)));
+    }
+    if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(format!("cursor={}", encode_query_component(c)));
+    }
+
+    let url = format!("{base}/api/documents?{}", params.join("&"));
+    let agent = build_agent(&base, 25);
+    let mut res = agent
+        .get(&url)
+        .header("x-api-key", key)
+        .header("Accept", "application/json")
+        .call()
+        .map_err(|e| format!("Dokumentenliste konnte nicht geladen werden: {e}"))?;
+
+    let status = res.status().as_u16();
+    let body = res.body_mut().read_to_string().unwrap_or_default();
+    if status == 401 || status == 403 {
+        return Err("Zugriff verweigert (HTTP 401/403). Bitte API-Key prüfen.".to_string());
+    }
+    if status == 404 {
+        return Err(format!(
+            "Route /api/documents nicht gefunden (HTTP 404 auf {base})."
+        ));
+    }
+    if !(200..300).contains(&status) {
+        let msg = parse_json_str(&body, "message")
+            .or_else(|| parse_json_str(&body, "error"))
+            .unwrap_or(body);
+        return Err(format!("Server-Fehler (HTTP {status}): {msg}"));
+    }
+    parse_document_list_response(&body)
+}
+
+/// Fetches full metadata and OCR text of a single document (`GET /api/documents/:id`).
+pub fn fetch_document_detail(cfg: &ServerConfig, id: u64) -> Result<DocumentDetail, String> {
+    let base = cfg.normalized_base_url()?;
+    let key = require_api_key(cfg)?;
+    let url = format!("{base}/api/documents/{id}");
+    let agent = build_agent(&base, 25);
+    let mut res = agent
+        .get(&url)
+        .header("x-api-key", key)
+        .header("Accept", "application/json")
+        .call()
+        .map_err(|e| format!("Dokument #{id} konnte nicht geladen werden: {e}"))?;
+
+    let status = res.status().as_u16();
+    let body = res.body_mut().read_to_string().unwrap_or_default();
+    if status == 401 || status == 403 {
+        return Err("Zugriff verweigert (HTTP 401/403).".to_string());
+    }
+    if !(200..300).contains(&status) {
+        let msg = parse_json_str(&body, "message")
+            .or_else(|| parse_json_str(&body, "error"))
+            .unwrap_or(body);
+        return Err(format!("Dokument-Fehler (HTTP {status}): {msg}"));
+    }
+    parse_document_detail_response(&body)
+}
+
+/// Fetches a document's rendered thumbnail image (`GET /api/documents/:id/thumb`).
+pub fn fetch_thumbnail(cfg: &ServerConfig, id: u64) -> Result<Vec<u8>, String> {
+    let base = cfg.normalized_base_url()?;
+    let key = require_api_key(cfg)?;
+    let url = format!("{base}/api/documents/{id}/thumb");
+    let agent = build_agent(&base, 20);
+    let mut res = agent
+        .get(&url)
+        .header("x-api-key", key)
+        .call()
+        .map_err(|e| format!("Vorschau konnte nicht geladen werden: {e}"))?;
+
+    let status = res.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("Thumbnail nicht verfügbar (HTTP {status})."));
+    }
+    res.body_mut()
+        .with_config()
+        .limit(12 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| format!("Vorschaubild konnte nicht gelesen werden: {e}"))
+}
+
+/// Downloads the document's PDF or original file (`GET /api/documents/:id/file`).
+pub fn download_document_file(
+    cfg: &ServerConfig,
+    id: u64,
+    original: bool,
+    fallback_filename: Option<&str>,
+) -> Result<DownloadedFile, String> {
+    let base = cfg.normalized_base_url()?;
+    let key = require_api_key(cfg)?;
+    let url = if original {
+        format!("{base}/api/documents/{id}/file?original=true&inline=true")
+    } else {
+        format!("{base}/api/documents/{id}/file?inline=true")
+    };
+
+    let agent = build_agent(&base, 90);
+    let mut res = agent
+        .get(&url)
+        .header("x-api-key", key)
+        .call()
+        .map_err(|e| format!("Datei-Download fehlgeschlagen: {e}"))?;
+
+    let status = res.status().as_u16();
+    if status == 401 || status == 403 {
+        return Err("Zugriff verweigert (HTTP 401/403).".to_string());
+    }
+    if !(200..300).contains(&status) {
+        let body = res.body_mut().read_to_string().unwrap_or_default();
+        return Err(format!("Download fehlgeschlagen (HTTP {status}): {body}"));
+    }
+
+    let mime_type = res
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "application/pdf".to_string());
+
+    let header_filename = res
+        .headers()
+        .get("content-disposition")
+        .and_then(|h| h.to_str().ok())
+        .and_then(parse_content_disposition_filename);
+
+    let mut filename = header_filename
+        .or_else(|| fallback_filename.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| format!("document-{id}"));
+    if mime_type.eq_ignore_ascii_case("application/pdf")
+        && !filename.to_ascii_lowercase().ends_with(".pdf")
+    {
+        filename.push_str(".pdf");
+    }
+
+    let bytes = res
+        .body_mut()
+        .with_config()
+        .limit(100 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| format!("Datei konnte nicht gelesen werden: {e}"))?;
+
+    Ok(DownloadedFile {
+        filename,
+        mime_type,
+        bytes,
+    })
+}
+
+/// Builds a browser-openable URL for a document from its detail `url` field.
+pub fn document_web_url(cfg: &ServerConfig, detail_url: &str, id: u64) -> Result<String, String> {
+    let trimmed = detail_url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    let base = cfg.normalized_base_url()?;
+    if trimmed.is_empty() {
+        Ok(format!("{base}/documents/{id}"))
+    } else if trimmed.starts_with('/') {
+        Ok(format!("{base}{trimmed}"))
+    } else {
+        Ok(format!("{base}/{trimmed}"))
+    }
+}
+
+fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    for part in header.split(';').map(str::trim) {
+        if let Some(rest) = part.strip_prefix("filename=") {
+            let unquoted = rest.trim().trim_matches('"').trim_matches('\'');
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -468,5 +929,95 @@ mod tests {
             cfg.normalized_base_url().unwrap(),
             "http://192.168.178.67:30226"
         );
+    }
+
+    #[test]
+    fn document_list_detail_metadata_and_download_work_against_mock_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                let first_line = req_str.lines().next().unwrap_or("");
+                assert!(req_str.to_ascii_lowercase().contains("x-api-key: key-99"));
+
+                let (content_type, extra_header, body): (&str, &str, Vec<u8>) = if first_line
+                    .starts_with("GET /api/metadata ")
+                {
+                    (
+                        "application/json",
+                        "",
+                        br##"{"tags":[{"id":7,"name":"Steuer","color":"#2ea043"}],"correspondents":[{"id":3,"name":"Stadtwerke"}],"documentTypes":[{"id":2,"name":"Rechnung"}]}"##.to_vec(),
+                    )
+                } else if first_line.starts_with("GET /api/documents?") {
+                    assert!(first_line.contains("q=Strom%202026"));
+                    (
+                        "application/json",
+                        "",
+                        br#"{"count":1,"nextCursor":null,"results":[{"id":128,"title":"Stromrechnung 2026","created":"2026-03-14","added":"2026-03-15","correspondent":3,"document_type":2,"tags":[7],"original_file_name":"strom.pdf","mime_type":"application/pdf","page_count":2,"status":"processed"}]}"#.to_vec(),
+                    )
+                } else if first_line.starts_with("GET /api/documents/128 ") {
+                    (
+                        "application/json",
+                        "",
+                        br#"{"id":128,"title":"Stromrechnung 2026","created":"2026-03-14","added":"2026-03-15","correspondent":3,"document_type":2,"tags":[7],"original_file_name":"strom.pdf","mime_type":"application/pdf","page_count":2,"status":"processed","content":"Jahresabrechnung 2026: 142,80 EUR","url":"/documents/128","has_archive":true,"note_count":1}"#.to_vec(),
+                    )
+                } else if first_line.starts_with("GET /api/documents/128/thumb ") {
+                    ("image/png", "", vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A])
+                } else if first_line.starts_with("GET /api/documents/128/file") {
+                    (
+                        "application/pdf",
+                        "Content-Disposition: inline; filename=\"stromrechnung-2026.pdf\"\r\n",
+                        b"%PDF-1.7 sample".to_vec(),
+                    )
+                } else {
+                    panic!("Unexpected request: {first_line}");
+                };
+
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+
+        let cfg = ServerConfig {
+            base_url: format!("http://{addr}"),
+            api_key: "key-99".into(),
+        };
+
+        let meta = fetch_metadata(&cfg).unwrap();
+        assert_eq!(meta.tag_name(7), "Steuer");
+        assert_eq!(meta.correspondent_name(3), "Stadtwerke");
+        assert_eq!(meta.document_type_name(2), "Rechnung");
+
+        let page = list_documents(&cfg, "Strom 2026", "-added", None, 25).unwrap();
+        assert_eq!(page.count, Some(1));
+        assert_eq!(page.results.len(), 1);
+        assert_eq!(page.results[0].id, 128);
+
+        let detail = fetch_document_detail(&cfg, 128).unwrap();
+        assert_eq!(detail.content, "Jahresabrechnung 2026: 142,80 EUR");
+        assert!(detail.has_archive);
+        assert_eq!(
+            document_web_url(&cfg, &detail.url, 128).unwrap(),
+            format!("http://{addr}/documents/128")
+        );
+
+        let thumb = fetch_thumbnail(&cfg, 128).unwrap();
+        assert_eq!(&thumb[..4], &[0x89, b'P', b'N', b'G']);
+
+        let file = download_document_file(&cfg, 128, false, None).unwrap();
+        assert_eq!(file.filename, "stromrechnung-2026.pdf");
+        assert_eq!(file.mime_type, "application/pdf");
+        assert_eq!(file.bytes, b"%PDF-1.7 sample");
+
+        server.join().unwrap();
     }
 }

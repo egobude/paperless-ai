@@ -15,9 +15,10 @@ use rune_kit::{
 };
 
 use crate::api::DocumentItem;
+use crate::icons;
 use crate::state::{
     ACCENT_LABELS, ActiveTab, ConnectionBanner, DOC_SORT_LABELS, QueueStatus, QueuedDocument,
-    State, appearance_from_index, appearance_to_index, format_bytes,
+    State, UPLOAD_PRESETS, appearance_from_index, appearance_to_index, format_bytes,
 };
 
 const DESKTOP_BREAKPOINT: f32 = 760.0;
@@ -68,8 +69,8 @@ fn desktop_titlebar(t: tok::Theme, accent: Color, k: &Kit, maximized: bool, full
         .key("titlebar-left")
         .center_y()
         .gap(8.0)
-        .child(el().size(10.0, 10.0).radius(3.0).fill(accent))
-        .child(text("Paperless-AI Desktop").font(type_::TITLE).color(t.text));
+        .child(icons::brand_logo(20.0, accent))
+        .child(text("Paperless-AI").font(type_::TITLE).color(t.text));
 
     if full_screen {
         left = left.child(
@@ -204,6 +205,98 @@ fn section_card(t: tok::Theme, key: &'static str, title: &'static str) -> El {
         .child(text(title).font(type_::SECTION).color(t.text_secondary))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn icon_action_button(
+    key: &'static str,
+    label: String,
+    icon: El,
+    t: tok::Theme,
+    accent: Color,
+    primary: bool,
+    disabled: bool,
+    grow: bool,
+    height: f32,
+    action: fn(&mut State, &mut Tx),
+) -> El {
+    let fg = if primary { t.knob } else { t.text };
+    let bg = if primary { accent } else { t.bg };
+    let hover = if primary { accent.alpha(0.88) } else { t.hover };
+
+    let mut btn = row()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .focusable(!disabled)
+        .h(height)
+        .px(14.0)
+        .center()
+        .gap(7.0)
+        .radius(10.0)
+        .fill(bg)
+        .motion(motion::SNAPPY)
+        .child(icon)
+        .child(text(label).font(type_::LABEL).color(fg));
+
+    if !primary {
+        btn = btn.border(1.0, t.card_border);
+    }
+    if grow {
+        btn = btn.grow(1.0).min_w(0.0);
+    }
+    if disabled {
+        btn = btn.opacity(0.45);
+    } else {
+        btn = btn.hover(hover).press(t.press).on_press(action);
+    }
+    btn
+}
+
+fn setup_onboarding_banner(t: tok::Theme, accent: Color, k: &Kit) -> El {
+    row()
+        .key("setup-banner")
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .center_y()
+        .gap(12.0)
+        .radius(14.0)
+        .fill(accent.alpha(0.11))
+        .border(1.0, accent.alpha(0.45))
+        .child(
+            el()
+                .size(38.0, 38.0)
+                .radius(10.0)
+                .fill(accent.alpha(0.18))
+                .center()
+                .child(icons::server(20.0, accent)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Paperless-AI verbinden")
+                        .font(type_::TITLE)
+                        .color(t.text),
+                )
+                .child(
+                    text("Server-URL und API-Key einmalig hinterlegen, danach direkt senden & Dokumente ansehen.")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(
+            Button::new("Einrichten")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State| s.tab = ActiveTab::Settings)
+                .build(k)
+                .key("setup-banner-btn"),
+        )
+}
+
 fn connection_pill(s: &State, k: &Kit) -> El {
     let (label, variant) = match &s.connection {
         ConnectionBanner::Connected {
@@ -235,7 +328,14 @@ fn connection_pill(s: &State, k: &Kit) -> El {
         .child(Badge::new(label).variant(variant).build(k))
 }
 
-fn queue_item_row(doc: &QueuedDocument, t: tok::Theme, k: &Kit, uploading: bool) -> El {
+fn queue_item_row(
+    doc: &QueuedDocument,
+    t: tok::Theme,
+    accent: Color,
+    k: &Kit,
+    uploading: bool,
+    is_desktop: bool,
+) -> El {
     let doc_id = doc.id;
     let (badge_label, badge_variant) = match &doc.status {
         QueueStatus::Ready => ("Bereit".to_string(), BadgeVariant::Neutral),
@@ -249,13 +349,41 @@ fn queue_item_row(doc: &QueuedDocument, t: tok::Theme, k: &Kit, uploading: bool)
         QueueStatus::Failed(_) => ("Fehler".to_string(), BadgeVariant::Danger),
     };
 
-    let meta = format!("{} · {}", format_bytes(doc.size_bytes), doc.mime);
+    let file_icon = if doc.mime.starts_with("image/") {
+        icons::image(17.0, accent)
+    } else {
+        icons::file_text(17.0, accent)
+    };
+    let icon_tile = el()
+        .size(34.0, 34.0)
+        .radius(8.0)
+        .fill(accent.alpha(0.12))
+        .center()
+        .child(file_icon);
+
+    let short_mime = if doc.mime.contains("pdf") {
+        "PDF"
+    } else if doc.mime.starts_with("image/") {
+        "Bild"
+    } else if doc.mime.contains("word") || doc.mime.contains("officedocument") {
+        "Office"
+    } else {
+        "Datei"
+    };
+    let meta = format!("{} · {short_mime}", format_bytes(doc.size_bytes));
     let mut info_col = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(2.0)
+        .gap(4.0)
         .child(text(doc.name.clone()).font(type_::LABEL).color(t.text).wrap())
-        .child(text(meta).font(type_::BODY).color(t.text_secondary));
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(Badge::new(badge_label).variant(badge_variant).build(k))
+                .child(text(meta).font(type_::BODY).color(t.text_secondary)),
+        );
 
     if let QueueStatus::Failed(err) = &doc.status {
         info_col = info_col.child(
@@ -276,16 +404,17 @@ fn queue_item_row(doc: &QueuedDocument, t: tok::Theme, k: &Kit, uploading: bool)
         .radius(10.0)
         .fill(t.bg)
         .border(1.0, t.card_border)
-        .child(info_col)
-        .child(Badge::new(badge_label).variant(badge_variant).build(k));
+        .child(icon_tile)
+        .child(info_col);
 
     if !uploading {
+        let rm_size = if is_desktop { 32.0 } else { 40.0 };
         let remove = el()
             .key(format!("remove-{doc_id}"))
             .role("button")
             .label(format!("{} entfernen", doc.name))
             .focusable(true)
-            .size(28.0, 28.0)
+            .size(rm_size, rm_size)
             .center()
             .radius(8.0)
             .hover(t.hover)
@@ -293,7 +422,7 @@ fn queue_item_row(doc: &QueuedDocument, t: tok::Theme, k: &Kit, uploading: bool)
             .on_press(move |s: &mut State| s.remove_queued(doc_id))
             .child(
                 text("×")
-                    .font(TextStyle::new(15.0, 500.0))
+                    .font(TextStyle::new(16.0, 500.0))
                     .color(t.text_secondary)
                     .a11y_hidden(),
             );
@@ -304,44 +433,48 @@ fn queue_item_row(doc: &QueuedDocument, t: tok::Theme, k: &Kit, uploading: bool)
 }
 
 fn intake_buttons(t: tok::Theme, accent: Color) -> El {
-    let pick_docs_btn = el()
+    let pick_docs_btn = row()
         .key("pick-docs-btn")
         .role("button")
         .label("Dokumente wählen")
         .focusable(true)
         .grow(1.0)
-        .min_h(52.0)
+        .min_w(0.0)
+        .min_h(56.0)
         .px(14.0)
         .py(10.0)
         .center()
+        .gap(10.0)
         .radius(12.0)
         .fill(accent)
         .hover(accent.alpha(0.9))
         .press(t.press)
         .motion(motion::SNAPPY)
         .on_press(|_: &mut State, tx: &mut Tx| pick_documents(tx))
+        .child(icons::file_plus(20.0, t.knob))
         .child(
             col()
-                .center()
                 .gap(2.0)
-                .child(text("Dokumente wählen").font(type_::TITLE).color(t.knob))
+                .child(text("Dokumente").font(type_::TITLE).color(t.knob))
                 .child(
                     text("PDF, Scans, Office")
                         .font(type_::BODY)
-                        .color(t.knob.alpha(0.85)),
+                        .color(t.knob.alpha(0.86)),
                 ),
         );
 
-    let pick_photos_btn = el()
+    let pick_photos_btn = row()
         .key("pick-photos-btn")
         .role("button")
         .label("Fotos wählen")
         .focusable(true)
         .grow(1.0)
-        .min_h(52.0)
+        .min_w(0.0)
+        .min_h(56.0)
         .px(14.0)
         .py(10.0)
         .center()
+        .gap(10.0)
         .radius(12.0)
         .fill(t.bg)
         .border(1.0, t.card_border)
@@ -349,9 +482,9 @@ fn intake_buttons(t: tok::Theme, accent: Color) -> El {
         .press(t.press)
         .motion(motion::SNAPPY)
         .on_press(|_: &mut State, tx: &mut Tx| pick_photos(tx))
+        .child(icons::image(20.0, accent))
         .child(
             col()
-                .center()
                 .gap(2.0)
                 .child(text("Fotos / Galerie").font(type_::TITLE).color(t.text))
                 .child(
@@ -376,11 +509,11 @@ fn drop_zone(s: &State, t: tok::Theme, accent: Color) -> El {
     col()
         .key("drop-zone")
         .w_full()
-        .min_h(88.0)
+        .min_h(112.0)
         .px(16.0)
-        .py(14.0)
+        .py(16.0)
         .center()
-        .gap(4.0)
+        .gap(8.0)
         .radius(12.0)
         .fill(fill)
         .border(if active { 2.0 } else { 1.0 }, border)
@@ -391,6 +524,14 @@ fn drop_zone(s: &State, t: tok::Theme, accent: Color) -> El {
         .on_drop_hover(|s: &mut State, over, _| {
             s.drag_over = over;
         })
+        .child(
+            el()
+                .size(40.0, 40.0)
+                .radius(20.0)
+                .fill(accent.alpha(if active { 0.28 } else { 0.14 }))
+                .center()
+                .child(icons::upload_cloud(20.0, accent)),
+        )
         .child(
             text(if active {
                 "Dateien jetzt loslassen zum Hinzufügen"
@@ -408,26 +549,26 @@ fn drop_zone(s: &State, t: tok::Theme, accent: Color) -> El {
         )
 }
 
-fn queue_card(s: &State, t: tok::Theme, k: &Kit, is_desktop: bool) -> El {
+fn queue_card(s: &State, t: tok::Theme, accent: Color, k: &Kit, is_desktop: bool) -> El {
     let mut card = section_card(t, "queue-card", "WARTESCHLANGE");
     if s.queue.is_empty() {
         let hint = if is_desktop {
-            "Noch keine Dateien in der Warteschlange. Ziehe Dateien in das Feld oben oder nutze „Dokumente wählen“ (Ctrl+O)."
+            "Noch keine Dateien ausgewählt. Ziehe Dateien in das Feld oben oder klicke auf „Dokumente“ (Ctrl+O)."
         } else {
-            "Noch keine Dateien ausgewählt. Tippe oben auf „Dokumente wählen“ oder „Fotos / Galerie“."
+            "Noch keine Dateien ausgewählt. Tippe oben auf „Dokumente“ oder „Fotos / Galerie“."
         };
         card = card.child(text(hint).font(type_::BODY).color(t.text_secondary).wrap());
     } else {
         let mut list = col().w_full().gap(8.0);
         for doc in &s.queue {
-            list = list.child(queue_item_row(doc, t, k, s.uploading));
+            list = list.child(queue_item_row(doc, t, accent, k, s.uploading, is_desktop));
         }
         card = card.child(list);
     }
     card
 }
 
-fn send_action_row(s: &State, k: &Kit) -> El {
+fn send_action_row(s: &State, t: tok::Theme, accent: Color) -> El {
     let pending = s.pending_count();
     let send_label = if s.uploading {
         "Wird hochgeladen…".to_string()
@@ -439,29 +580,33 @@ fn send_action_row(s: &State, k: &Kit) -> El {
         format!("{pending} Dokumente senden")
     };
 
-    let mut send_btn = Button::new(send_label)
-        .variant(ButtonVariant::Contrast)
-        .control_size(ControlSize::Large)
-        .on_press(|s: &mut State| s.start_upload());
-    if pending == 0 || s.uploading {
-        send_btn = send_btn.disabled(true);
-    }
-
-    let mut action_row = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(send_btn.build(k).key("send-btn").grow(1.0));
+    let disabled = pending == 0 || s.uploading;
+    let mut action_row = row().w_full().center_y().gap(8.0).child(icon_action_button(
+        "send-btn",
+        send_label,
+        icons::send(16.0, t.knob),
+        t,
+        accent,
+        true,
+        disabled,
+        true,
+        44.0,
+        |s, _| s.start_upload(),
+    ));
 
     if s.finished_count() > 0 && !s.uploading {
-        action_row = action_row.child(
-            Button::new("Leeren")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut State| s.clear_finished())
-                .build(k)
-                .key("clear-done-btn"),
-        );
+        action_row = action_row.child(icon_action_button(
+            "clear-done-btn",
+            "Leeren".to_string(),
+            icons::trash(15.0, t.text_secondary),
+            t,
+            accent,
+            false,
+            false,
+            false,
+            44.0,
+            |s, _| s.clear_finished(),
+        ));
     }
     action_row
 }
@@ -472,9 +617,15 @@ fn metadata_card(s: &State, t: tok::Theme, accent: Color, k: &Kit, always_expand
         .center_y()
         .justify_between()
         .child(
-            text("KI-VERARBEITUNG & METADATEN")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(icons::sparkles(14.0, accent))
+                .child(
+                    text("KI-VERARBEITUNG & METADATEN")
+                        .font(type_::SECTION)
+                        .color(t.text_secondary),
+                ),
         );
 
     if !always_expanded {
@@ -529,7 +680,8 @@ fn metadata_card(s: &State, t: tok::Theme, accent: Color, k: &Kit, always_expand
                         })
                         .build(k),
                 ),
-        );
+        )
+        .child(upload_preset_chips(s, t, accent));
 
     if always_expanded || s.show_metadata {
         card = card
@@ -595,6 +747,47 @@ fn metadata_card(s: &State, t: tok::Theme, accent: Color, k: &Kit, always_expand
     card
 }
 
+fn upload_preset_chips(s: &State, t: tok::Theme, accent: Color) -> El {
+    let mut chips = row().key("upload-presets").w_full().center_y().gap(6.0);
+    for (idx, preset) in UPLOAD_PRESETS.iter().enumerate() {
+        let active = s.active_preset == Some(idx);
+        chips = chips.child(
+            row()
+                .key(format!("preset-{idx}"))
+                .role("button")
+                .label(format!("Vorlage {}", preset.label))
+                .checked(active)
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(30.0)
+                .px(6.0)
+                .center()
+                .radius(999.0)
+                .fill(if active { accent.alpha(0.18) } else { t.bg })
+                .border(1.0, if active { accent } else { t.card_border })
+                .hover(t.hover)
+                .press(t.press)
+                .on_press(move |s: &mut State| s.toggle_upload_preset(idx))
+                .child(
+                    text(preset.label)
+                        .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
+                        .color(if active { accent } else { t.text_secondary }),
+                ),
+        );
+    }
+
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("SCHNELL-VORLAGEN")
+                .font(TextStyle::new(10.5, 600.0))
+                .color(t.text_secondary),
+        )
+        .child(chips)
+}
+
 fn status_card(s: &State, t: tok::Theme) -> El {
     let mut card = section_card(t, "status-card", "STATUS & VERLAUF").child(
         text(s.status_message.clone())
@@ -622,7 +815,74 @@ fn status_card(s: &State, t: tok::Theme) -> El {
 }
 
 fn settings_content(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) -> El {
+    let (conn_icon, conn_headline, conn_sub, conn_border) = match &s.connection {
+        ConnectionBanner::Connected {
+            version,
+            authenticated: true,
+            archive_mode,
+        } => (
+            icons::check_circle(18.0, Color::srgba_u8(46, 160, 67, 255)),
+            format!("Verbunden mit Paperless-AI v{version}"),
+            format!("Archiv-Modus: {archive_mode} · API-Key gültig"),
+            Color::srgba_u8(46, 160, 67, 130),
+        ),
+        ConnectionBanner::Connected {
+            version,
+            authenticated: false,
+            ..
+        } => (
+            icons::alert_circle(18.0, Color::srgba_u8(210, 153, 34, 255)),
+            format!("Server v{version} erreichbar, API-Key prüfen"),
+            "Bitte gültigen API-Key aus Paperless-AI → Einstellungen → API-Keys einfügen."
+                .to_string(),
+            Color::srgba_u8(210, 153, 34, 140),
+        ),
+        ConnectionBanner::Testing => (
+            icons::refresh(18.0, accent),
+            "Prüfe Verbindung…".to_string(),
+            "Kontaktiere Paperless-AI Server…".to_string(),
+            accent.alpha(0.5),
+        ),
+        ConnectionBanner::Error(err) => (
+            icons::alert_circle(18.0, Color::srgba_u8(235, 90, 90, 255)),
+            "Verbindung fehlgeschlagen".to_string(),
+            err.clone(),
+            Color::srgba_u8(235, 90, 90, 140),
+        ),
+        ConnectionBanner::Unconfigured => (
+            icons::server(18.0, t.text_secondary),
+            "Schnellstart: 1. URL · 2. API-Key · 3. Testen".to_string(),
+            "Der API-Key wird sicher im System-Keystore gespeichert.".to_string(),
+            t.card_border,
+        ),
+    };
+
+    let status_banner = row()
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .center_y()
+        .gap(10.0)
+        .radius(10.0)
+        .fill(t.bg)
+        .border(1.0, conn_border)
+        .child(conn_icon)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(conn_headline).font(type_::LABEL).color(t.text).wrap())
+                .child(
+                    text(conn_sub)
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+
     let server_card = section_card(t, "server-card", "PAPERLESS-AI SERVER (STANDALONE)")
+        .child(status_banner)
         .child(
             Field::new()
                 .label("Server-URL")
@@ -642,7 +902,7 @@ fn settings_content(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit
         .child(
             Field::new()
                 .label("API-Key (x-api-key)")
-                .suffix("In Paperless-AI unter Einstellungen → API-Keys erzeugen. Wird im System-Keystore gespeichert.")
+                .suffix("In Paperless-AI unter Einstellungen → API-Keys erzeugen.")
                 .control(
                     TextInput::new(&s.api_key)
                         .label("Paperless-AI API-Key")
@@ -680,12 +940,6 @@ fn settings_content(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit
                         .build(k)
                         .key("save-settings-btn"),
                 ),
-        )
-        .child(
-            text(s.status_message.clone())
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .wrap(),
         );
 
     let defaults_card = section_card(t, "defaults-card", "UPLOAD-STANDARDS")
@@ -905,7 +1159,83 @@ fn tag_pills_row(s: &State, tag_ids: &[u64], t: tok::Theme, max_tags: usize) -> 
     Some(pills)
 }
 
-fn docs_toolbar(s: &State, t: tok::Theme, k: &Kit, compact: bool) -> El {
+fn quick_tag_filter_bar(s: &State, t: tok::Theme, accent: Color, compact: bool) -> Option<El> {
+    if s.metadata.tags.is_empty() {
+        return None;
+    }
+    let mut tags: Vec<&crate::api::NamedItem> = s.metadata.tags.values().collect();
+    tags.sort_by_key(|a| a.name.to_lowercase());
+
+    let active_q = s.doc_search.text.trim();
+    let all_active = active_q.is_empty();
+
+    let mut bar = row().key("doc-tag-filters").w_full().center_y().gap(6.0);
+    bar = bar.child(
+        row()
+            .key("tag-filter-all")
+            .role("button")
+            .label("Alle Dokumente anzeigen")
+            .checked(all_active)
+            .focusable(true)
+            .px(10.0)
+            .py(4.0)
+            .center_y()
+            .radius(999.0)
+            .fill(if all_active { accent.alpha(0.18) } else { t.bg })
+            .border(1.0, if all_active { accent } else { t.card_border })
+            .hover(t.hover)
+            .press(t.press)
+            .on_press(|s: &mut State| s.filter_by_tag(None))
+            .child(
+                text("Alle")
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(if all_active { accent } else { t.text_secondary }),
+            ),
+    );
+
+    let max_chips = if compact { 3 } else { 5 };
+    for tag in tags.into_iter().take(max_chips) {
+        let tag_name = tag.name.clone();
+        let expected = if tag_name.contains(' ') {
+            format!("tag:\"{tag_name}\"")
+        } else {
+            format!("tag:{tag_name}")
+        };
+        let selected = active_q.eq_ignore_ascii_case(&expected);
+        let dot_color = tag.color.as_deref().and_then(parse_hex_color);
+
+        let mut chip = row()
+            .key(format!("tag-filter-{}", tag.id))
+            .role("button")
+            .label(format!("Nach Tag {} filtern", tag.name))
+            .checked(selected)
+            .focusable(true)
+            .px(10.0)
+            .py(4.0)
+            .center_y()
+            .gap(5.0)
+            .radius(999.0)
+            .fill(if selected { accent.alpha(0.18) } else { t.bg })
+            .border(1.0, if selected { accent } else { t.card_border })
+            .hover(t.hover)
+            .press(t.press)
+            .on_press(move |s: &mut State| s.filter_by_tag(Some(&tag_name)));
+
+        if let Some(c) = dot_color {
+            chip = chip.child(el().size(6.0, 6.0).radius(3.0).fill(c));
+        }
+        chip = chip.child(
+            text(tag.name.clone())
+                .font(TextStyle::new(11.5, 500.0))
+                .color(if selected { accent } else { t.text_secondary }),
+        );
+        bar = bar.child(chip);
+    }
+
+    Some(bar)
+}
+
+fn docs_toolbar(s: &State, t: tok::Theme, accent: Color, k: &Kit, compact: bool) -> El {
     let mut search_row = row()
         .w_full()
         .center_y()
@@ -922,14 +1252,18 @@ fn docs_toolbar(s: &State, t: tok::Theme, k: &Kit, compact: bool) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(
-            Button::new("Suchen")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State| s.load_documents(false))
-                .build(k)
-                .key("doc-search-btn"),
-        );
+        .child(icon_action_button(
+            "doc-search-btn",
+            "Suchen".to_string(),
+            icons::search(15.0, t.knob),
+            t,
+            accent,
+            true,
+            false,
+            false,
+            34.0,
+            |s, _| s.load_documents(false),
+        ));
 
     if !s.doc_search.text.is_empty() {
         search_row = search_row.child(
@@ -965,13 +1299,22 @@ fn docs_toolbar(s: &State, t: tok::Theme, k: &Kit, compact: bool) -> El {
         .on_pick(|s: &mut State, idx: usize, _: &mut Tx| s.set_doc_sort(idx))
         .build(k);
 
-    let refresh_btn = Button::new(if s.docs_loading { "Lädt…" } else { "Aktualisieren" })
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .disabled(s.docs_loading)
-        .on_press(|s: &mut State| s.load_documents(false))
-        .build(k)
-        .key("doc-refresh-btn");
+    let refresh_btn = icon_action_button(
+        "doc-refresh-btn",
+        if s.docs_loading {
+            "Lädt…".to_string()
+        } else {
+            "Aktualisieren".to_string()
+        },
+        icons::refresh(14.0, t.text_secondary),
+        t,
+        accent,
+        false,
+        s.docs_loading,
+        false,
+        30.0,
+        |s, _| s.load_documents(false),
+    );
 
     let controls_row = if compact {
         col()
@@ -1003,7 +1346,7 @@ fn docs_toolbar(s: &State, t: tok::Theme, k: &Kit, compact: bool) -> El {
             )
     };
 
-    col()
+    let mut card = col()
         .key("docs-toolbar")
         .w_full()
         .px(14.0)
@@ -1013,7 +1356,13 @@ fn docs_toolbar(s: &State, t: tok::Theme, k: &Kit, compact: bool) -> El {
         .fill(t.card)
         .border(1.0, t.card_border)
         .child(search_row)
-        .child(controls_row)
+        .child(controls_row);
+
+    if let Some(tag_bar) = quick_tag_filter_bar(s, t, accent, compact) {
+        card = card.child(tag_bar);
+    }
+
+    card
 }
 
 fn doc_list_item(s: &State, doc: &DocumentItem, t: tok::Theme, accent: Color, k: &Kit) -> El {
@@ -1228,15 +1577,18 @@ fn doc_list_column(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
     list
 }
 
-fn meta_kv_row(label: &'static str, value: String, t: tok::Theme) -> El {
+fn meta_kv_row(icon: El, label: &'static str, value: String, t: tok::Theme) -> El {
     row()
         .w_full()
-        .gap(12.0)
+        .center_y()
+        .gap(10.0)
         .child(
-            text(label)
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .w(104.0),
+            row()
+                .w(118.0)
+                .center_y()
+                .gap(7.0)
+                .child(icon)
+                .child(text(label).font(type_::BODY).color(t.text_secondary)),
         )
         .child(
             text(value)
@@ -1248,23 +1600,35 @@ fn meta_kv_row(label: &'static str, value: String, t: tok::Theme) -> El {
         )
 }
 
-fn doc_detail_pane(s: &State, t: tok::Theme, k: &Kit, show_back: bool) -> El {
+fn doc_detail_pane(s: &State, t: tok::Theme, accent: Color, k: &Kit, show_back: bool) -> El {
     let mut pane = col().key("doc-detail-pane").w_full().gap(12.0);
 
     if show_back {
-        pane = pane.child(
-            row().w_full().child(
-                Button::new("← Zurück zur Übersicht")
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State| {
-                        s.selected_doc_id = None;
-                        s.file_action_status = None;
-                    })
-                    .build(k)
-                    .key("doc-back-btn"),
+        let mut back_row = row().w_full().center_y().justify_between().child(
+            icon_action_button(
+                "doc-back-btn",
+                "Übersicht".to_string(),
+                icons::arrow_left(15.0, t.text),
+                t,
+                accent,
+                false,
+                false,
+                false,
+                36.0,
+                |s, _| {
+                    s.selected_doc_id = None;
+                    s.file_action_status = None;
+                },
             ),
         );
+        if let Some(id) = s.selected_doc_id {
+            back_row = back_row.child(
+                Badge::new(format!("Dokument #{id}"))
+                    .variant(BadgeVariant::Neutral)
+                    .build(k),
+            );
+        }
+        pane = pane.child(back_row);
     }
 
     let Some(doc) = s.selected_document_item() else {
@@ -1272,17 +1636,21 @@ fn doc_detail_pane(s: &State, t: tok::Theme, k: &Kit, show_back: bool) -> El {
             col()
                 .w_full()
                 .px(20.0)
-                .py(36.0)
+                .py(40.0)
                 .center()
-                .gap(8.0)
+                .gap(10.0)
                 .radius(14.0)
                 .fill(t.card)
                 .border(1.0, t.card_border)
                 .child(
-                    text("Dokument auswählen")
-                        .font(type_::TITLE)
-                        .color(t.text),
+                    el()
+                        .size(44.0, 44.0)
+                        .radius(12.0)
+                        .fill(accent.alpha(0.12))
+                        .center()
+                        .child(icons::documents(22.0, accent)),
                 )
+                .child(text("Dokument auswählen").font(type_::TITLE).color(t.text))
                 .child(
                     text("Klicke links auf ein Dokument, um Vorschau, Metadaten und erkannten Text anzuzeigen oder die Datei zu öffnen.")
                         .font(type_::BODY)
@@ -1293,16 +1661,13 @@ fn doc_detail_pane(s: &State, t: tok::Theme, k: &Kit, show_back: bool) -> El {
     };
 
     let doc_id = doc.id;
-    let detail = s
-        .selected_detail
-        .as_ref()
-        .filter(|d| d.item.id == doc_id);
+    let detail = s.selected_detail.as_ref().filter(|d| d.item.id == doc_id);
 
     // Visual preview box (rendered thumbnail from Paperless-AI)
     let mut preview_box = el()
         .key("doc-preview-img")
         .w_full()
-        .h(230.0)
+        .h(220.0)
         .radius(10.0)
         .clip_rounded(10.0)
         .fill(t.bg)
@@ -1312,10 +1677,16 @@ fn doc_detail_pane(s: &State, t: tok::Theme, k: &Kit, show_back: bool) -> El {
         preview_box = preview_box.pixels_fit(img.pixels(), SurfaceFit::Fit);
     } else if s.thumb_failed.contains(&doc_id) {
         preview_box = preview_box.child(
-            text("Keine Bildvorschau – mit „Öffnen“ direkt anzeigen")
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .wrap(),
+            col()
+                .center()
+                .gap(6.0)
+                .child(icons::file_text(24.0, t.text_secondary))
+                .child(
+                    text("Keine Bildvorschau – mit „Öffnen“ direkt anzeigen")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
         );
     } else {
         preview_box = preview_box.child(
@@ -1336,42 +1707,51 @@ fn doc_detail_pane(s: &State, t: tok::Theme, k: &Kit, show_back: bool) -> El {
     }
 
     let open_label = if s.file_action_busy {
-        "Lade…"
+        "Lade…".to_string()
     } else {
-        "Öffnen"
+        "Öffnen".to_string()
     };
     let actions = row()
         .key("doc-actions-row")
         .w_full()
         .center_y()
         .gap(8.0)
-        .child(
-            Button::new(open_label)
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .disabled(s.file_action_busy)
-                .on_press(|s: &mut State| s.open_selected_document_file())
-                .build(k)
-                .key("doc-open-btn")
-                .grow(1.0),
-        )
-        .child(
-            Button::new("Speichern")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .disabled(s.file_action_busy)
-                .on_press(|s: &mut State, tx: &mut Tx| s.save_selected_document_file(tx))
-                .build(k)
-                .key("doc-save-btn"),
-        )
-        .child(
-            Button::new("Web-UI")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| s.open_selected_in_browser(tx))
-                .build(k)
-                .key("doc-web-btn"),
-        );
+        .child(icon_action_button(
+            "doc-open-btn",
+            open_label,
+            icons::eye(15.0, t.knob),
+            t,
+            accent,
+            true,
+            s.file_action_busy,
+            true,
+            38.0,
+            |s, _| s.open_selected_document_file(),
+        ))
+        .child(icon_action_button(
+            "doc-save-btn",
+            "Speichern".to_string(),
+            icons::download(15.0, t.text),
+            t,
+            accent,
+            false,
+            s.file_action_busy,
+            false,
+            38.0,
+            |s, tx| s.save_selected_document_file(tx),
+        ))
+        .child(icon_action_button(
+            "doc-web-btn",
+            "Web-UI".to_string(),
+            icons::external_link(14.0, t.text),
+            t,
+            accent,
+            false,
+            false,
+            false,
+            38.0,
+            |s, tx| s.open_selected_in_browser(tx),
+        ));
 
     let mut top_card = col()
         .key("doc-preview-card")
@@ -1401,33 +1781,208 @@ fn doc_detail_pane(s: &State, t: tok::Theme, k: &Kit, show_back: bool) -> El {
         );
     }
 
-    // Metadata card
-    let mut meta_card = section_card(t, "doc-meta-card", "METADATEN");
-    if let Some(cid) = doc.correspondent {
-        meta_card = meta_card.child(meta_kv_row("Korrespondent", s.metadata.correspondent_name(cid), t));
-    }
-    if let Some(dtid) = doc.document_type {
-        meta_card = meta_card.child(meta_kv_row("Dokumenttyp", s.metadata.document_type_name(dtid), t));
-    }
-    if let Some(created) = short_date(doc.created.as_deref()) {
-        meta_card = meta_card.child(meta_kv_row("Erstellt", created.to_string(), t));
-    }
-    if let Some(added) = short_date(doc.added.as_deref()) {
-        meta_card = meta_card.child(meta_kv_row("Hinzugefügt", added.to_string(), t));
-    }
-    if let Some(pages) = doc.page_count {
-        meta_card = meta_card.child(meta_kv_row("Seiten", pages.to_string(), t));
-    }
-    if let Some(fname) = &doc.original_file_name {
-        meta_card = meta_card.child(meta_kv_row("Datei", fname.clone(), t));
-    }
-    if let Some(pills) = tag_pills_row(s, &doc.tags, t, 12) {
-        meta_card = meta_card
-            .child(el().w_full().h(1.0).fill(t.separator))
-            .child(pills);
+    // Metadata card with inline edit mode (PATCH /api/documents/:id)
+    let mut meta_header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(
+            text("METADATEN")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        );
+    if !s.editing_doc {
+        meta_header = meta_header.child(icon_action_button(
+            "doc-edit-btn",
+            "Bearbeiten".to_string(),
+            icons::edit(13.0, t.text_secondary),
+            t,
+            accent,
+            false,
+            false,
+            false,
+            28.0,
+            |s, _| s.begin_edit_document(),
+        ));
     }
 
-    // OCR / extracted text card
+    let mut meta_card = col()
+        .key("doc-meta-card")
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(t.card)
+        .border(1.0, if s.editing_doc { accent.alpha(0.6) } else { t.card_border })
+        .child(meta_header);
+
+    if s.editing_doc {
+        meta_card = meta_card
+            .child(
+                Field::new()
+                    .label("Titel")
+                    .control(
+                        TextInput::new(&s.edit_title)
+                            .label("Dokumenttitel")
+                            .placeholder("Titel eingeben")
+                            .width(None)
+                            .on_edit(|s: &mut State| &mut s.edit_title)
+                            .on_submit(|s: &mut State, _: &mut Tx| s.save_edit_document())
+                            .build(k)
+                            .key("edit-title-input"),
+                    )
+                    .build(k),
+            )
+            .child(
+                Field::new()
+                    .label("Korrespondent")
+                    .control(
+                        TextInput::new(&s.edit_correspondent)
+                            .label("Korrespondent")
+                            .placeholder("z. B. Stadtwerke (leer = entfernen)")
+                            .width(None)
+                            .on_edit(|s: &mut State| &mut s.edit_correspondent)
+                            .build(k)
+                            .key("edit-corr-input"),
+                    )
+                    .build(k),
+            )
+            .child(
+                Field::new()
+                    .label("Dokumenttyp")
+                    .control(
+                        TextInput::new(&s.edit_doc_type)
+                            .label("Dokumenttyp")
+                            .placeholder("z. B. Rechnung")
+                            .width(None)
+                            .on_edit(|s: &mut State| &mut s.edit_doc_type)
+                            .build(k)
+                            .key("edit-type-input"),
+                    )
+                    .build(k),
+            )
+            .child(
+                Field::new()
+                    .label("Erstellt am (JJJJ-MM-TT)")
+                    .control(
+                        TextInput::new(&s.edit_created)
+                            .label("Erstellungsdatum")
+                            .placeholder("2026-03-14")
+                            .width(None)
+                            .on_edit(|s: &mut State| &mut s.edit_created)
+                            .build(k)
+                            .key("edit-created-input"),
+                    )
+                    .build(k),
+            )
+            .child(
+                Field::new()
+                    .label("Tags (kommagetrennt)")
+                    .control(
+                        TextInput::new(&s.edit_tags)
+                            .label("Tags")
+                            .placeholder("z. B. Steuer, Energie")
+                            .width(None)
+                            .on_edit(|s: &mut State| &mut s.edit_tags)
+                            .on_submit(|s: &mut State, _: &mut Tx| s.save_edit_document())
+                            .build(k)
+                            .key("edit-tags-input"),
+                    )
+                    .build(k),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(icon_action_button(
+                        "doc-edit-save-btn",
+                        if s.edit_saving {
+                            "Speichert…".to_string()
+                        } else {
+                            "Speichern".to_string()
+                        },
+                        icons::check(15.0, t.knob),
+                        t,
+                        accent,
+                        true,
+                        s.edit_saving,
+                        true,
+                        36.0,
+                        |s, _| s.save_edit_document(),
+                    ))
+                    .child(icon_action_button(
+                        "doc-edit-cancel-btn",
+                        "Abbrechen".to_string(),
+                        el().size(0.0, 0.0),
+                        t,
+                        accent,
+                        false,
+                        s.edit_saving,
+                        false,
+                        36.0,
+                        |s, _| s.cancel_edit_document(),
+                    )),
+            );
+    } else {
+        if let Some(cid) = doc.correspondent {
+            meta_card = meta_card.child(meta_kv_row(
+                icons::user(14.0, t.text_secondary),
+                "Korrespondent",
+                s.metadata.correspondent_name(cid),
+                t,
+            ));
+        }
+        if let Some(dtid) = doc.document_type {
+            meta_card = meta_card.child(meta_kv_row(
+                icons::tag(14.0, t.text_secondary),
+                "Dokumenttyp",
+                s.metadata.document_type_name(dtid),
+                t,
+            ));
+        }
+        if let Some(created) = short_date(doc.created.as_deref()) {
+            meta_card = meta_card.child(meta_kv_row(
+                icons::calendar(14.0, t.text_secondary),
+                "Erstellt",
+                created.to_string(),
+                t,
+            ));
+        }
+        if let Some(added) = short_date(doc.added.as_deref()) {
+            meta_card = meta_card.child(meta_kv_row(
+                icons::calendar(14.0, t.text_secondary),
+                "Hinzugefügt",
+                added.to_string(),
+                t,
+            ));
+        }
+        if let Some(pages) = doc.page_count {
+            meta_card = meta_card.child(meta_kv_row(
+                icons::documents(14.0, t.text_secondary),
+                "Seiten",
+                pages.to_string(),
+                t,
+            ));
+        }
+        if let Some(fname) = &doc.original_file_name {
+            meta_card = meta_card.child(meta_kv_row(
+                icons::file_text(14.0, t.text_secondary),
+                "Datei",
+                fname.clone(),
+                t,
+            ));
+        }
+        if let Some(pills) = tag_pills_row(s, &doc.tags, t, 12) {
+            meta_card = meta_card
+                .child(el().w_full().h(1.0).fill(t.separator))
+                .child(pills);
+        }
+    }
+
+    // OCR / extracted text card with 1-click Copy button
+    let has_ocr = detail.is_some_and(|d| !d.content.trim().is_empty());
     let ocr_body = if s.detail_loading && detail.is_none() {
         "Lade Dokumentinhalt…".to_string()
     } else if let Some(err) = &s.detail_error {
@@ -1446,19 +2001,54 @@ fn doc_detail_pane(s: &State, t: tok::Theme, k: &Kit, show_back: bool) -> El {
         "Tippe auf ein Dokument, um den erkannten Text zu laden.".to_string()
     };
 
-    let ocr_card = section_card(t, "doc-ocr-card", "ERKANNTER TEXT (OCR)").child(
-        text(ocr_body)
-            .font(type_::BODY)
-            .color(t.text)
-            .wrap(),
-    );
+    let mut ocr_header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(
+            text("ERKANNTER TEXT (OCR)")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        );
+    if has_ocr {
+        ocr_header = ocr_header.child(icon_action_button(
+            "doc-copy-ocr-btn",
+            "Kopieren".to_string(),
+            icons::copy(13.0, t.text_secondary),
+            t,
+            accent,
+            false,
+            false,
+            false,
+            28.0,
+            |s, tx| s.copy_selected_ocr_text(tx),
+        ));
+    }
+
+    let ocr_card = col()
+        .key("doc-ocr-card")
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(ocr_header)
+        .child(text(ocr_body).font(type_::BODY).color(t.text).wrap());
 
     pane.child(top_card).child(meta_card).child(ocr_card)
 }
 
 fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
-    let nav_item = |key: &'static str, label: &'static str, target: ActiveTab, badge: Option<usize>| {
+    let nav_item = |key: &'static str,
+                    label: &'static str,
+                    target: ActiveTab,
+                    icon: fn(f32, Color) -> El,
+                    badge: Option<usize>| {
         let active = s.tab == target;
+        let fg = if active { accent } else { t.text };
+        let icon_fg = if active { accent } else { t.text_secondary };
         let mut r = row()
             .key(key)
             .role("tab")
@@ -1466,12 +2056,12 @@ fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
             .checked(active)
             .focusable(true)
             .w_full()
-            .h(36.0)
-            .px(12.0)
+            .h(38.0)
+            .px(11.0)
             .center_y()
             .justify_between()
-            .radius(8.0)
-            .fill(if active { accent.alpha(0.16) } else { Color::TRANSPARENT })
+            .radius(9.0)
+            .fill(if active { accent.alpha(0.15) } else { Color::TRANSPARENT })
             .hover(t.hover)
             .press(t.press)
             .on_press(move |s: &mut State| {
@@ -1482,9 +2072,11 @@ fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
                 }
             })
             .child(
-                text(label)
-                    .font(type_::LABEL)
-                    .color(if active { accent } else { t.text }),
+                row()
+                    .center_y()
+                    .gap(10.0)
+                    .child(icon(17.0, icon_fg))
+                    .child(text(label).font(type_::LABEL).color(fg)),
             );
         if let Some(count) = badge.filter(|&c| c > 0) {
             r = r.child(
@@ -1502,24 +2094,30 @@ fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
 
     col()
         .key("desktop-sidebar")
-        .w(230.0)
+        .w(234.0)
         .h_full()
         .px(14.0)
         .py(18.0)
         .gap(14.0)
         .fill(t.card)
         .child(
-            col()
-                .gap(4.0)
+            row()
+                .center_y()
+                .gap(10.0)
+                .child(icons::brand_logo(32.0, accent))
                 .child(
-                    text("Paperless-AI")
-                        .font(TextStyle::new(20.0, 600.0))
-                        .color(t.text),
-                )
-                .child(
-                    text("Desktop App")
-                        .font(type_::BODY)
-                        .color(t.text_secondary),
+                    col()
+                        .gap(1.0)
+                        .child(
+                            text("Paperless-AI")
+                                .font(TextStyle::new(17.0, 600.0))
+                                .color(t.text),
+                        )
+                        .child(
+                            text("Dokumente & KI-Archiv")
+                                .font(TextStyle::new(11.5, 400.0))
+                                .color(t.text_secondary),
+                        ),
                 ),
         )
         .child(connection_pill(s, k))
@@ -1532,18 +2130,21 @@ fn desktop_sidebar(s: &State, t: tok::Theme, accent: Color, k: &Kit) -> El {
                     "nav-send",
                     "Dokumente senden",
                     ActiveTab::Send,
+                    icons::upload_cloud,
                     Some(s.pending_count()),
                 ))
                 .child(nav_item(
                     "nav-documents",
                     "Dokumente",
                     ActiveTab::Documents,
+                    icons::documents,
                     s.docs_total.map(|c| c as usize),
                 ))
                 .child(nav_item(
                     "nav-settings",
                     "Einstellungen",
                     ActiveTab::Settings,
+                    icons::settings,
                     None,
                 )),
         )
@@ -1581,7 +2182,7 @@ fn desktop_layout(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) 
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .pr(4.0)
-                .child(doc_detail_pane(s, t, k, false));
+                .child(doc_detail_pane(s, t, accent, k, false));
 
             col()
                 .key("content")
@@ -1592,7 +2193,7 @@ fn desktop_layout(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) 
                 .px(24.0)
                 .py(18.0)
                 .gap(14.0)
-                .child(docs_toolbar(s, t, k, false))
+                .child(docs_toolbar(s, t, accent, k, false))
                 .child(
                     row()
                         .key("desktop-docs-split")
@@ -1605,25 +2206,31 @@ fn desktop_layout(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) 
                 )
         }
         ActiveTab::Send => {
-            let left_col = col()
+            let mut left_col = col()
                 .key("desktop-send-left")
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(14.0)
+                .gap(14.0);
+            if !s.is_configured() {
+                left_col = left_col.child(setup_onboarding_banner(t, accent, k));
+            }
+            left_col = left_col
                 .child(
                     section_card(t, "intake-card", "DOKUMENTE HINZUFÜGEN")
                         .child(drop_zone(s, t, accent))
                         .child(intake_buttons(t, accent)),
                 )
-                .child(queue_card(s, t, k, true))
-                .child(send_action_row(s, k));
+                .child(queue_card(s, t, accent, k, true))
+                .child(send_action_row(s, t, accent));
 
-            let right_col = col()
+            let mut right_col = col()
                 .key("desktop-send-right")
                 .w(320.0)
                 .gap(14.0)
-                .child(metadata_card(s, t, accent, k, true))
-                .child(status_card(s, t));
+                .child(metadata_card(s, t, accent, k, true));
+            if !s.recent_uploads.is_empty() || s.uploading || !s.queue.is_empty() {
+                right_col = right_col.child(status_card(s, t));
+            }
 
             col()
                 .key("content")
@@ -1670,6 +2277,96 @@ fn desktop_layout(s: &State, t: tok::Theme, dark: bool, accent: Color, k: &Kit) 
         .child(content_pane)
 }
 
+fn mobile_bottom_nav(s: &State, t: tok::Theme, accent: Color, bottom_inset: f32) -> El {
+    let tab_btn = |key: &'static str,
+                   label: &'static str,
+                   target: ActiveTab,
+                   icon: fn(f32, Color) -> El,
+                   badge: Option<usize>| {
+        let active = s.tab == target;
+        let fg = if active { accent } else { t.text_secondary };
+        let mut icon_row = row().center().gap(4.0).child(icon(20.0, fg));
+        if let Some(count) = badge.filter(|&c| c > 0) {
+            icon_row = icon_row.child(
+                el()
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(999.0)
+                    .fill(accent)
+                    .child(
+                        text(count.to_string())
+                            .font(TextStyle::new(10.0, 600.0))
+                            .color(t.knob),
+                    ),
+            );
+        }
+
+        col()
+            .key(key)
+            .role("tab")
+            .label(label)
+            .checked(active)
+            .focusable(true)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(54.0)
+            .center()
+            .gap(3.0)
+            .radius(10.0)
+            .fill(if active { accent.alpha(0.12) } else { Color::TRANSPARENT })
+            .hover(t.hover)
+            .press(t.press)
+            .on_press(move |s: &mut State| {
+                if target == ActiveTab::Documents {
+                    s.open_documents_tab();
+                } else {
+                    s.tab = target;
+                }
+            })
+            .child(icon_row)
+            .child(
+                text(label)
+                    .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
+                    .color(fg),
+            )
+    };
+
+    col()
+        .key("mobile-bottom-nav")
+        .w_full()
+        .fill(t.card)
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(
+            row()
+                .w_full()
+                .px(10.0)
+                .pt(6.0)
+                .pb(8.0 + bottom_inset)
+                .gap(6.0)
+                .child(tab_btn(
+                    "mob-nav-send",
+                    "Senden",
+                    ActiveTab::Send,
+                    icons::upload_cloud,
+                    Some(s.pending_count()),
+                ))
+                .child(tab_btn(
+                    "mob-nav-docs",
+                    "Dokumente",
+                    ActiveTab::Documents,
+                    icons::documents,
+                    None,
+                ))
+                .child(tab_btn(
+                    "mob-nav-settings",
+                    "Einstellungen",
+                    ActiveTab::Settings,
+                    icons::settings,
+                    None,
+                )),
+        )
+}
+
 fn mobile_layout(
     s: &State,
     t: tok::Theme,
@@ -1680,7 +2377,7 @@ fn mobile_layout(
     keyboard_inset: f32,
 ) -> El {
     let [top, right, bottom, left] = safe_area;
-    let bottom_pad = bottom.max(keyboard_inset);
+    let keyboard_open = keyboard_inset > 40.0;
 
     let header = row()
         .key("app-header")
@@ -1689,55 +2386,55 @@ fn mobile_layout(
         .justify_between()
         .gap(8.0)
         .child(
-            col()
-                .gap(2.0)
+            row()
+                .center_y()
+                .gap(10.0)
+                .child(icons::brand_logo(30.0, accent))
                 .child(
-                    text("Paperless-AI")
-                        .font(TextStyle::new(22.0, 600.0))
-                        .color(t.text),
-                )
-                .child(
-                    text("Dokumente & Scans direkt verarbeiten")
-                        .font(type_::BODY)
-                        .color(t.text_secondary),
+                    col()
+                        .gap(1.0)
+                        .child(
+                            text("Paperless-AI")
+                                .font(TextStyle::new(19.0, 600.0))
+                                .color(t.text),
+                        )
+                        .child(
+                            text("Dokumente & KI-Archiv")
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(t.text_secondary),
+                        ),
                 ),
         )
         .child(connection_pill(s, k));
 
-    let nav = SegmentedControl::new(&ActiveTab::LABELS, Some(s.tab.as_index()))
-        .key("main-tabs")
-        .label("Navigation")
-        .as_tabs()
-        .width(None)
-        .on_pick(|s: &mut State, idx: usize, _: &mut Tx| {
-            let next = ActiveTab::from_index(idx);
-            if next == ActiveTab::Documents {
-                s.open_documents_tab();
-            } else {
-                s.tab = next;
-            }
-        })
-        .build(k);
-
     let body = match s.tab {
-        ActiveTab::Send => col()
-            .key("send-tab")
-            .w_full()
-            .gap(12.0)
-            .child(section_card(t, "intake-card", "DOKUMENTE HINZUFÜGEN").child(intake_buttons(t, accent)))
-            .child(queue_card(s, t, k, false))
-            .child(metadata_card(s, t, accent, k, false))
-            .child(send_action_row(s, k))
-            .child(status_card(s, t)),
+        ActiveTab::Send => {
+            let mut c = col().key("send-tab").w_full().gap(12.0);
+            if !s.is_configured() {
+                c = c.child(setup_onboarding_banner(t, accent, k));
+            }
+            c = c
+                .child(
+                    section_card(t, "intake-card", "DOKUMENTE HINZUFÜGEN")
+                        .child(intake_buttons(t, accent)),
+                )
+                .child(queue_card(s, t, accent, k, false))
+                .child(metadata_card(s, t, accent, k, false))
+                .child(send_action_row(s, t, accent));
+            if !s.recent_uploads.is_empty() || s.uploading || !s.queue.is_empty() {
+                c = c.child(status_card(s, t));
+            }
+            c
+        }
         ActiveTab::Documents => {
             if s.selected_doc_id.is_some() {
-                doc_detail_pane(s, t, k, true)
+                doc_detail_pane(s, t, accent, k, true)
             } else {
                 col()
                     .key("docs-tab")
                     .w_full()
                     .gap(12.0)
-                    .child(docs_toolbar(s, t, k, true))
+                    .child(docs_toolbar(s, t, accent, k, true))
                     .child(doc_list_column(s, t, accent, k))
             }
         }
@@ -1750,20 +2447,34 @@ fn mobile_layout(
         .self_center()
         .gap(14.0)
         .child(header)
-        .child(nav)
         .child(body);
 
-    col()
+    let scroll = col()
         .key("content")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .pt(14.0 + top)
+        .pt(12.0 + top)
         .pr(16.0 + right)
-        .pb(20.0 + bottom_pad)
+        .pb(if keyboard_open {
+            16.0 + keyboard_inset
+        } else {
+            16.0
+        })
         .pl(16.0 + left)
-        .child(inner)
+        .child(inner);
+
+    let mut shell = col()
+        .key("mobile-shell")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(scroll);
+    if !keyboard_open {
+        shell = shell.child(mobile_bottom_nav(s, t, accent, bottom));
+    }
+    shell
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -1779,6 +2490,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (win_w, _) = cx.window_size();
     let is_desktop = !cfg!(target_os = "android") && win_w >= DESKTOP_BREAKPOINT;
 
+    #[allow(unused_mut)]
     let mut root = col()
         .key("window")
         .w_full()

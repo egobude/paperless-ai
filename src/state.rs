@@ -9,15 +9,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rune::credentials::Credentials;
 use rune::prefs::Prefs;
 use rune::{
-    AppHandle, ColorScheme, FileDialogOptions, FileHandle, Image, ImageCache, TextEdit, Tx, Waker,
-    WindowPlacement,
+    AppHandle, ColorScheme, FileDialogOptions, FileHandle, Image, ImageCache, SharedContent,
+    TextEdit, Tx, Waker, WindowPlacement,
 };
 #[cfg(target_os = "android")]
 use rune::Share;
 use rune_notify::Notification;
 
 use crate::api::{
-    self, DocumentDetail, DocumentItem, MetadataCatalog, ServerConfig, UploadFile,
+    self, DocumentDetail, DocumentItem, DocumentUpdate, MetadataCatalog, ServerConfig, UploadFile,
     UploadItemResult, UploadOptions,
 };
 
@@ -33,6 +33,36 @@ pub const ACCENT_LABELS: [&str; 6] = [
 
 pub const DOC_SORT_LABELS: [&str; 3] = ["Neueste", "Datum", "Titel"];
 pub const DOC_SORT_KEYS: [&str; 3] = ["-added", "-created", "title"];
+
+#[derive(Clone, Copy, Debug)]
+pub struct UploadPreset {
+    pub label: &'static str,
+    pub tags: &'static str,
+    pub prompt: &'static str,
+}
+
+pub const UPLOAD_PRESETS: [UploadPreset; 4] = [
+    UploadPreset {
+        label: "Rechnung",
+        tags: "Rechnung",
+        prompt: "Rechnungsbetrag, Datum, Aussteller und Rechnungsnummer erkennen.",
+    },
+    UploadPreset {
+        label: "Steuer",
+        tags: "Steuer, Beleg",
+        prompt: "Steuerrelevanter Beleg: Aussteller, Gesamtbetrag und Steuerjahr erfassen.",
+    },
+    UploadPreset {
+        label: "Garantie",
+        tags: "Garantie, Kaufbeleg",
+        prompt: "Produktname, Händler, Kaufdatum und Garantiezeitraum erkennen.",
+    },
+    UploadPreset {
+        label: "Vertrag",
+        tags: "Vertrag",
+        prompt: "Vertragspartner, Vertragsbeginn und Kündigungsfrist erkennen.",
+    },
+];
 
 const KEY_SERVER_URL: &str = "server.url";
 const KEY_API_KEY_FALLBACK: &str = "server.api_key_fallback";
@@ -182,6 +212,7 @@ pub struct State {
 
     // Per-upload metadata overrides
     pub show_metadata: bool,
+    pub active_preset: Option<usize>,
     pub doc_title: TextEdit,
     pub doc_tags: TextEdit,
     pub doc_correspondent: TextEdit,
@@ -212,6 +243,13 @@ pub struct State {
     pub selected_detail: Option<DocumentDetail>,
     pub detail_loading: bool,
     pub detail_error: Option<String>,
+    pub editing_doc: bool,
+    pub edit_title: TextEdit,
+    pub edit_correspondent: TextEdit,
+    pub edit_doc_type: TextEdit,
+    pub edit_created: TextEdit,
+    pub edit_tags: TextEdit,
+    pub edit_saving: bool,
     pub file_action_busy: bool,
     pub file_action_status: Option<String>,
     pub image_cache: Option<ImageCache>,
@@ -275,6 +313,7 @@ impl State {
             background_upload: background,
             connection,
             show_metadata: false,
+            active_preset: None,
             doc_title: TextEdit::new(""),
             doc_tags: TextEdit::new(default_tags),
             doc_correspondent: TextEdit::new(""),
@@ -305,6 +344,13 @@ impl State {
             selected_detail: None,
             detail_loading: false,
             detail_error: None,
+            editing_doc: false,
+            edit_title: TextEdit::new(""),
+            edit_correspondent: TextEdit::new(""),
+            edit_doc_type: TextEdit::new(""),
+            edit_created: TextEdit::new(""),
+            edit_tags: TextEdit::new(""),
+            edit_saving: false,
             file_action_busy: false,
             file_action_status: None,
             image_cache: None,
@@ -361,6 +407,63 @@ impl State {
         if self.is_configured() {
             self.load_documents(false);
         }
+    }
+
+    pub fn filter_by_tag(&mut self, tag_name: Option<&str>) {
+        let next = match tag_name {
+            None => String::new(),
+            Some(name) if name.contains(' ') => format!("tag:\"{name}\""),
+            Some(name) => format!("tag:{name}"),
+        };
+        if self.doc_search.text.trim() == next {
+            return;
+        }
+        self.doc_search = TextEdit::new(next);
+        if self.is_configured() {
+            self.load_documents(false);
+        }
+    }
+
+    pub fn copy_selected_ocr_text(&mut self, tx: &mut Tx) {
+        let Some(id) = self.selected_doc_id else {
+            return;
+        };
+        let Some(detail) = self.selected_detail.as_ref().filter(|d| d.item.id == id) else {
+            return;
+        };
+        let content = detail.content.trim();
+        if content.is_empty() {
+            self.file_action_status = Some("Kein OCR-Text zum Kopieren vorhanden.".to_string());
+            return;
+        }
+        tx.copy(content.to_string());
+        self.file_action_status = Some("Erkannter Text in Zwischenablage kopiert.".to_string());
+    }
+
+    pub fn auto_connect_on_startup(&mut self) {
+        if !self.is_configured() || self.connection != ConnectionBanner::Unconfigured {
+            return;
+        }
+        let cfg = self.server_config();
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.connection = ConnectionBanner::Testing;
+        let _ = rune::task::spawn("paperless-auto-connect", move || {
+            let res = api::test_connection(&cfg);
+            handle.update(move |s: &mut State, _: &mut Tx| match res {
+                Ok(info) => {
+                    s.connection = ConnectionBanner::Connected {
+                        version: info.version,
+                        authenticated: info.authenticated,
+                        archive_mode: info.archive_mode,
+                    };
+                }
+                Err(err) => {
+                    s.connection = ConnectionBanner::Error(err);
+                }
+            });
+        });
     }
 
     pub fn load_documents(&mut self, append: bool) {
@@ -468,6 +571,10 @@ impl State {
     }
 
     pub fn select_document(&mut self, id: u64) {
+        if self.selected_doc_id != Some(id) {
+            self.editing_doc = false;
+            self.edit_saving = false;
+        }
         self.selected_doc_id = Some(id);
         self.detail_error = None;
         self.file_action_status = None;
@@ -574,6 +681,124 @@ impl State {
             return Some(&detail.item);
         }
         self.documents.iter().find(|d| d.id == id)
+    }
+
+    pub fn begin_edit_document(&mut self) {
+        let Some(doc) = self.selected_document_item().cloned() else {
+            return;
+        };
+        self.edit_title = TextEdit::new(doc.title);
+        self.edit_correspondent = TextEdit::new(
+            doc.correspondent
+                .map(|id| self.metadata.correspondent_name(id))
+                .unwrap_or_default(),
+        );
+        self.edit_doc_type = TextEdit::new(
+            doc.document_type
+                .map(|id| self.metadata.document_type_name(id))
+                .unwrap_or_default(),
+        );
+        self.edit_created = TextEdit::new(
+            doc.created
+                .as_deref()
+                .map(|s| s.get(..10).unwrap_or(s))
+                .unwrap_or_default(),
+        );
+        let tags_csv = doc
+            .tags
+            .iter()
+            .map(|&tid| self.metadata.tag_name(tid))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.edit_tags = TextEdit::new(tags_csv);
+        self.editing_doc = true;
+        self.edit_saving = false;
+        self.file_action_status = None;
+    }
+
+    pub fn cancel_edit_document(&mut self) {
+        self.editing_doc = false;
+        self.edit_saving = false;
+    }
+
+    pub fn save_edit_document(&mut self) {
+        if self.edit_saving {
+            return;
+        }
+        let Some(id) = self.selected_doc_id else {
+            return;
+        };
+        let title = self.edit_title.text.trim().to_string();
+        if title.is_empty() {
+            self.file_action_status = Some("Der Dokumenttitel darf nicht leer sein.".to_string());
+            return;
+        }
+        let tags: Vec<String> = self
+            .edit_tags
+            .text
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        let update = DocumentUpdate {
+            title: Some(title.clone()),
+            created: non_empty(&self.edit_created.text),
+            correspondent: non_empty(&self.edit_correspondent.text),
+            document_type: non_empty(&self.edit_doc_type.text),
+            tags,
+        };
+
+        let Some(handle) = self.app_handle.clone() else {
+            if let Some(item) = self.documents.iter_mut().find(|d| d.id == id) {
+                item.title = title.clone();
+                item.created = update.created.clone();
+            }
+            if let Some(detail) = self.selected_detail.as_mut().filter(|d| d.item.id == id) {
+                detail.item.title = title;
+                detail.item.created = update.created;
+            }
+            self.editing_doc = false;
+            self.file_action_status = Some("Änderungen gespeichert (Headless).".to_string());
+            return;
+        };
+
+        let cfg = self.server_config();
+        self.edit_saving = true;
+        self.file_action_status = Some("Speichere Metadaten…".to_string());
+
+        if let Err(err) = rune::task::spawn("paperless-doc-patch", move || {
+            let res = api::update_document_metadata(&cfg, id, &update);
+            let refreshed_meta = if res.is_ok() {
+                api::fetch_metadata(&cfg).ok()
+            } else {
+                None
+            };
+            handle.update(move |s: &mut State, _: &mut Tx| {
+                s.edit_saving = false;
+                if let Some(meta) = refreshed_meta {
+                    s.metadata = meta;
+                    s.metadata_loaded = true;
+                }
+                match res {
+                    Ok(updated) => {
+                        if let Some(row) = s.documents.iter_mut().find(|d| d.id == id) {
+                            *row = updated.item.clone();
+                        }
+                        s.selected_detail = Some(updated);
+                        s.editing_doc = false;
+                        s.file_action_status = Some("Metadaten gespeichert.".to_string());
+                    }
+                    Err(err) => {
+                        s.file_action_status = Some(err);
+                    }
+                }
+            });
+        }) {
+            self.edit_saving = false;
+            self.file_action_status = Some(format!("Speicher-Task fehlgeschlagen: {err}"));
+        }
     }
 
     pub fn open_selected_in_browser(&mut self, tx: &mut Tx) {
@@ -862,6 +1087,55 @@ impl State {
             return;
         }
         self.enqueue_handles(handles);
+    }
+
+    pub fn handle_shared_content(&mut self, shared: &SharedContent) {
+        self.tab = ActiveTab::Send;
+        if let Some(subj) = shared.subject.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && self.doc_title.text.trim().is_empty()
+        {
+            self.doc_title = TextEdit::new(subj);
+        }
+
+        if !shared.files.is_empty() {
+            let count = shared.files.len();
+            self.enqueue_handles(shared.files.clone());
+            self.status_message = if count == 1 {
+                "1 geteilte Datei bereit zum Senden an Paperless-AI.".to_string()
+            } else {
+                format!("{count} geteilte Dateien bereit zum Senden an Paperless-AI.")
+            };
+        } else if let Some(txt) = shared.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let name = shared
+                .subject
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("{}.txt", sanitize_filename(s, 0).trim_end_matches(".pdf")))
+                .unwrap_or_else(|| "geteilte-notiz.txt".to_string());
+            let handle =
+                FileHandle::from_bytes(name, txt.as_bytes().to_vec()).with_mime("text/plain");
+            self.enqueue_handles(vec![handle]);
+            self.status_message = "Geteilter Text als Notiz bereit zum Senden.".to_string();
+        }
+    }
+
+    pub fn toggle_upload_preset(&mut self, idx: usize) {
+        let Some(preset) = UPLOAD_PRESETS.get(idx) else {
+            return;
+        };
+        if self.active_preset == Some(idx) {
+            self.active_preset = None;
+            self.doc_tags = TextEdit::new(self.default_tags.text.clone());
+            self.doc_prompt = TextEdit::new("");
+            self.status_message = "Vorlage entfernt.".to_string();
+        } else {
+            self.active_preset = Some(idx);
+            self.doc_tags = TextEdit::new(preset.tags);
+            self.doc_prompt = TextEdit::new(preset.prompt);
+            self.run_ai_analysis = true;
+            self.status_message = format!("Vorlage „{}“ aktiv (Tags & KI-Hinweis gesetzt).", preset.label);
+        }
     }
 
     pub fn record_placement(&self, p: WindowPlacement) {

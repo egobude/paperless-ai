@@ -9,5 +9,5 @@ compact = false
 [bundle]
 name = "Paperless-AI"
 id = "dev.rune.paperless_ai"
-icon = "assets/paperless-mobile.png"
+icon = "assets/paperless-ai.png"
 category = "Office"

@@ -149,6 +149,15 @@ pub struct DownloadedFile {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocumentUpdate {
+    pub title: Option<String>,
+    pub created: Option<String>,
+    pub correspondent: Option<String>,
+    pub document_type: Option<String>,
+    pub tags: Vec<String>,
+}
+
 fn is_private_or_loopback(base_url: &str) -> bool {
     let rest = base_url
         .strip_prefix("http://")
@@ -583,23 +592,7 @@ pub fn parse_document_list_response(raw: &str) -> Result<DocumentPage, String> {
 pub fn parse_document_detail_response(raw: &str) -> Result<DocumentDetail, String> {
     let parsed = rune_json::parse_owned(raw)
         .map_err(|e| format!("Ungültige JSON-Antwort von /api/documents/:id: {e}"))?;
-    let item = parse_document_item(&parsed)
-        .ok_or_else(|| "Dokument-Antwort enthält keine gültige Dokument-ID.".to_string())?;
-    let content = parsed
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let url = parse_str_opt(&parsed, "url").unwrap_or_else(|| format!("/documents/{}", item.id));
-    let has_archive = matches!(parsed.get("has_archive"), Some(Value::Bool(true)));
-    let note_count = parsed.get("note_count").and_then(Value::as_u64);
-    Ok(DocumentDetail {
-        item,
-        content,
-        url,
-        has_archive,
-        note_count,
-    })
+    parse_document_detail_value(&parsed)
 }
 
 /// Fetches tag, correspondent, and document-type catalogs (`GET /api/metadata`).
@@ -793,6 +786,121 @@ pub fn download_document_file(
         filename,
         mime_type,
         bytes,
+    })
+}
+
+/// Updates a document's metadata via `PATCH /api/documents/:id`.
+/// Missing tag, correspondent, and documentType names are created automatically by Paperless-AI.
+pub fn update_document_metadata(
+    cfg: &ServerConfig,
+    id: u64,
+    update: &DocumentUpdate,
+) -> Result<DocumentDetail, String> {
+    let base = cfg.normalized_base_url()?;
+    let key = require_api_key(cfg)?;
+    let url = format!("{base}/api/documents/{id}");
+
+    let payload = build_patch_payload(update);
+    let agent = build_agent(&base, 25);
+    let mut res = agent
+        .patch(&url)
+        .header("x-api-key", key)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .send(payload.as_bytes())
+        .map_err(|e| format!("Speichern fehlgeschlagen: {e}"))?;
+
+    let status = res.status().as_u16();
+    let body = res.body_mut().read_to_string().unwrap_or_default();
+    if status == 401 || status == 403 {
+        return Err("Keine Berechtigung zum Bearbeiten (HTTP 401/403).".to_string());
+    }
+    if !(200..300).contains(&status) {
+        let msg = parse_json_str(&body, "message")
+            .or_else(|| parse_json_str(&body, "error"))
+            .unwrap_or(body);
+        return Err(format!("Speichern fehlgeschlagen (HTTP {status}): {msg}"));
+    }
+
+    let parsed = rune_json::parse_owned(&body)
+        .map_err(|e| format!("Ungültige JSON-Antwort von PATCH /api/documents/{id}: {e}"))?;
+    let doc_val = parsed.get("document").unwrap_or(&parsed);
+    parse_document_detail_value(doc_val)
+}
+
+pub fn build_patch_payload(update: &DocumentUpdate) -> String {
+    let mut fields: Vec<String> = Vec::new();
+    if let Some(title) = update.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        fields.push(format!("\"title\":{}", json_string(title)));
+    }
+    match update.created.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => fields.push(format!("\"created\":{}", json_string(c))),
+        None => fields.push("\"created\":null".to_string()),
+    }
+    match update
+        .correspondent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(c) => fields.push(format!("\"correspondent\":{}", json_string(c))),
+        None => fields.push("\"correspondent\":null".to_string()),
+    }
+    match update
+        .document_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(dt) => fields.push(format!("\"documentType\":{}", json_string(dt))),
+        None => fields.push("\"documentType\":null".to_string()),
+    }
+    let tags_json: Vec<String> = update
+        .tags
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .map(json_string)
+        .collect();
+    fields.push(format!("\"tags\":[{}]", tags_json.join(",")));
+    format!("{{{}}}", fields.join(","))
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn parse_document_detail_value(parsed: &Value) -> Result<DocumentDetail, String> {
+    let item = parse_document_item(parsed)
+        .ok_or_else(|| "Dokument-Antwort enthält keine gültige Dokument-ID.".to_string())?;
+    let content = parsed
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let url = parse_str_opt(parsed, "url").unwrap_or_else(|| format!("/documents/{}", item.id));
+    let has_archive = matches!(parsed.get("has_archive"), Some(Value::Bool(true)));
+    let note_count = parsed.get("note_count").and_then(Value::as_u64);
+    Ok(DocumentDetail {
+        item,
+        content,
+        url,
+        has_archive,
+        note_count,
     })
 }
 
@@ -1019,5 +1127,63 @@ mod tests {
         assert_eq!(file.bytes, b"%PDF-1.7 sample");
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn patch_document_metadata_updates_via_mock_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if req_buf.ends_with(b"}") {
+                    break;
+                }
+            }
+            let req_str = String::from_utf8_lossy(&req_buf).to_string();
+            assert!(req_str.starts_with("PATCH /api/documents/128 HTTP/1.1"));
+            assert!(req_str.to_ascii_lowercase().contains("x-api-key: key-99"));
+            assert!(req_str.contains("\"title\":\"Strom 2026 neu\""));
+            assert!(req_str.contains("\"correspondent\":\"Stadtwerke\""));
+            assert!(req_str.contains("\"documentType\":\"Rechnung\""));
+            assert!(req_str.contains("\"tags\":[\"Steuer\",\"Energie\"]"));
+
+            let body = r#"{"document":{"id":128,"title":"Strom 2026 neu","created":"2026-03-14","added":"2026-03-15","correspondent":3,"document_type":2,"tags":[7,8],"original_file_name":"strom.pdf","mime_type":"application/pdf","page_count":2,"status":"processed","content":"OCR","url":"/documents/128","has_archive":true},"notes":[],"changed":["title","tags"]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let cfg = ServerConfig {
+            base_url: format!("http://{addr}"),
+            api_key: "key-99".into(),
+        };
+        let updated = update_document_metadata(
+            &cfg,
+            128,
+            &DocumentUpdate {
+                title: Some("Strom 2026 neu".into()),
+                created: Some("2026-03-14".into()),
+                correspondent: Some("Stadtwerke".into()),
+                document_type: Some("Rechnung".into()),
+                tags: vec!["Steuer".into(), "Energie".into()],
+            },
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(updated.item.title, "Strom 2026 neu");
+        assert_eq!(updated.item.tags, vec![7, 8]);
     }
 }

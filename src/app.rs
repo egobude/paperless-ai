@@ -3,15 +3,15 @@
 use std::sync::{Arc, Mutex};
 
 use rune::prefs::Prefs;
-use rune::{App, AppSpec, ColorScheme, FileHandle, Key, KeyEvent, Tx};
+use rune::{App, AppSpec, ColorScheme, FileHandle, Key, KeyEvent, SharedContent, Tx};
 #[cfg(not(target_os = "android"))]
 use rune::{MenuItem, Shortcut, Titlebar, WindowPlacement};
 use rune_notify::Identity;
 
 use crate::api::{DocumentDetail, DocumentItem, MetadataCatalog, NamedItem};
-use crate::state::{
-    APP_ID, APP_NAME, ActiveTab, ConnectionBanner, QueueStatus, State, load_placement,
-};
+#[cfg(not(target_os = "android"))]
+use crate::state::load_placement;
+use crate::state::{APP_ID, APP_NAME, ActiveTab, ConnectionBanner, QueueStatus, State};
 use crate::view;
 
 const DEMO_DOC_THUMB_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="420" viewBox="0 0 320 420">
@@ -274,7 +274,8 @@ pub fn start() {
     rune::set_app_id(APP_ID);
 
     if !headless {
-        let identity = Identity::new(APP_ID, APP_NAME).icon_name("document-send");
+        let _ = rune::set_app_icon(include_bytes!("../assets/paperless-ai.png").to_vec());
+        let identity = Identity::new(APP_ID, APP_NAME).icon_name("paperless-ai");
         let _ = rune_notify::register(&identity);
         rune_notify::prepare();
     }
@@ -304,7 +305,12 @@ pub fn start() {
 
     let spec = AppSpec::<State> {
         min_size,
-        setup: Some(|s: &mut State, waker| s.set_waker(waker)),
+        setup: Some(|s: &mut State, waker| {
+            s.set_waker(waker);
+            if !rune::is_headless() {
+                s.auto_connect_on_startup();
+            }
+        }),
         on_key: Some(on_key),
         scenes: &[
             ("default", |_| {}),
@@ -352,7 +358,13 @@ pub fn start() {
     };
 
     #[allow(unused_mut)]
-    let mut app = App::new(spec).color_scheme(initial_scheme);
+    let mut app = App::new(spec)
+        .color_scheme(initial_scheme)
+        .on_share(|s: &mut State, shared: SharedContent, _| s.handle_shared_content(&shared))
+        .on_open_files(|s: &mut State, paths, _| {
+            s.tab = ActiveTab::Send;
+            s.enqueue_paths(paths);
+        });
 
     #[cfg(not(target_os = "android"))]
     {
@@ -459,8 +471,15 @@ mod tests {
         rt.frame(0.0);
 
         assert!(rt.find("docs-toolbar").is_some());
+        assert!(rt.find("doc-tag-filters").is_some());
         assert!(rt.find("doc-item-128").is_some());
         assert!(rt.find("doc-item-127").is_some());
+
+        let (tx, ty) = rt.find("tag-filter-1").unwrap();
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.doc_search.text, "tag:Steuer");
 
         let (x, y) = rt.find("doc-item-127").unwrap();
         rt.pointer_down(x, y);
@@ -472,6 +491,7 @@ mod tests {
         assert!(rt.find("doc-save-btn").is_some());
         assert!(rt.find("doc-web-btn").is_some());
         assert!(rt.find("doc-ocr-card").is_some());
+        assert!(rt.find("doc-copy-ocr-btn").is_some());
     }
 
     #[test]
@@ -481,6 +501,7 @@ mod tests {
         let mut rt = Runtime::new(initial, view::view, (390.0, 844.0), Env::new(true, 3.0));
         rt.frame(0.0);
 
+        assert!(rt.find("mobile-bottom-nav").is_some());
         assert!(rt.find("doc-item-128").is_some());
         assert!(rt.find("doc-back-btn").is_none());
 
@@ -503,11 +524,43 @@ mod tests {
     }
 
     #[test]
-    fn android_manifest_has_internet_and_rune_activity() {
+    fn android_manifest_has_internet_icon_and_rune_activity() {
         let manifest = include_str!("../AndroidManifest.xml");
         assert!(manifest.contains("android.permission.INTERNET"));
         assert!(manifest.contains("android.permission.ACCESS_NETWORK_STATE"));
+        assert!(manifest.contains(r#"android:icon="@mipmap/ic_launcher""#));
+        assert!(manifest.contains("android.intent.action.SEND"));
+        assert!(manifest.contains("android.intent.action.SEND_MULTIPLE"));
         assert!(manifest.contains(r#"android:value="paperless_ai""#));
         assert!(manifest.contains(r#"android:usesCleartextTraffic="true""#));
+    }
+
+    #[test]
+    fn presets_share_intent_and_inline_metadata_edit_work() {
+        let mut s = State::default();
+        s.toggle_upload_preset(1); // Steuer
+        assert_eq!(s.active_preset, Some(1));
+        assert_eq!(s.doc_tags.text, "Steuer, Beleg");
+        assert!(!s.doc_prompt.text.is_empty());
+
+        let shared = SharedContent::new()
+            .with_subject("Telekom Rechnung")
+            .with_file(
+                FileHandle::from_bytes("telekom.pdf", b"%PDF-1.4".to_vec())
+                    .with_mime("application/pdf"),
+            );
+        s.handle_shared_content(&shared);
+        assert_eq!(s.tab, ActiveTab::Send);
+        assert_eq!(s.doc_title.text, "Telekom Rechnung");
+        assert_eq!(s.pending_count(), 1);
+
+        populate_demo_documents(&mut s, true);
+        s.begin_edit_document();
+        assert!(s.editing_doc);
+        assert_eq!(s.edit_correspondent.text, "Stadtwerke Münster");
+        s.edit_title = rune::TextEdit::new("Stromrechnung 2026 (Geprüft)");
+        s.save_edit_document();
+        assert!(!s.editing_doc);
+        assert_eq!(s.documents[0].title, "Stromrechnung 2026 (Geprüft)");
     }
 }

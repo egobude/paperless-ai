@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod app;
+pub mod icons;
 pub mod state;
 pub mod view;
 

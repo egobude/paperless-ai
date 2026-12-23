@@ -236,6 +236,16 @@ pub fn format_bytes(bytes: Option<u64>) -> String {
     }
 }
 
+#[derive(Clone)]
+pub struct ImageLightbox {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub image: Image,
+    pub zoom: f32,
+    pub loading_full: bool,
+    pub doc_id: Option<u64>,
+}
+
 pub struct State {
     pub tab: ActiveTab,
     pub appearance: ColorScheme,
@@ -261,10 +271,14 @@ pub struct State {
     // Document queue & status
     pub next_doc_id: u64,
     pub queue: Vec<QueuedDocument>,
+    pub queue_previews: HashMap<u64, Image>,
     pub drag_over: bool,
     pub uploading: bool,
     pub status_message: String,
     pub recent_uploads: Vec<String>,
+
+    // Fullscreen image lightbox overlay
+    pub lightbox: Option<ImageLightbox>,
 
     // Document archive browser & viewer
     pub doc_search: TextEdit,
@@ -368,6 +382,7 @@ impl State {
             doc_prompt: TextEdit::new(""),
             next_doc_id: 1,
             queue: Vec::new(),
+            queue_previews: HashMap::new(),
             drag_over: false,
             uploading: false,
             status_message: if configured {
@@ -376,6 +391,7 @@ impl State {
                 "Bitte in den Einstellungen Server-URL und API-Key hinterlegen.".to_string()
             },
             recent_uploads: Vec::new(),
+            lightbox: None,
             doc_search: TextEdit::new(""),
             doc_sort_idx: 0,
             metadata: MetadataCatalog::default(),
@@ -1314,12 +1330,16 @@ impl State {
 
     pub fn enqueue_handles(&mut self, handles: Vec<FileHandle>) {
         let count = handles.len();
+        let mut image_jobs: Vec<(u64, FileHandle)> = Vec::new();
         for handle in handles {
             let name = handle.name().to_string();
             let mime = api::guess_mime(&name, handle.mime());
             let size_bytes = handle.size();
             let id = self.next_doc_id;
             self.next_doc_id += 1;
+            if mime.starts_with("image/") {
+                image_jobs.push((id, handle.clone()));
+            }
             self.queue.push(QueuedDocument {
                 id,
                 handle,
@@ -1329,10 +1349,149 @@ impl State {
                 status: QueueStatus::Ready,
             });
         }
+        if !image_jobs.is_empty() {
+            if let Some(app_handle) = self.app_handle.clone() {
+                let _ = rune::task::spawn("paperless-queue-thumbs", move || {
+                    for (qid, file) in image_jobs {
+                        if let Ok(bytes) = file.read_bytes()
+                            && !bytes.is_empty()
+                        {
+                            app_handle.update(move |s: &mut State, _: &mut Tx| {
+                                let img = s
+                                    .ensure_image_cache()
+                                    .load(Arc::<[u8]>::from(bytes));
+                                s.queue_previews.insert(qid, img);
+                            });
+                        }
+                    }
+                });
+            } else {
+                for (qid, file) in image_jobs {
+                    if let Ok(bytes) = file.read_bytes()
+                        && !bytes.is_empty()
+                    {
+                        let img = self.ensure_image_cache().load(Arc::<[u8]>::from(bytes));
+                        self.queue_previews.insert(qid, img);
+                    }
+                }
+            }
+        }
         if count == 1 {
             self.status_message = "1 Dokument zur Warteschlange hinzugefügt.".to_string();
         } else if count > 1 {
             self.status_message = format!("{count} Dokumente zur Warteschlange hinzugefügt.");
+        }
+    }
+
+    pub fn open_document_lightbox(&mut self, doc_id: u64) {
+        let Some(thumb) = self.thumbnails.get(&doc_id).cloned() else {
+            return;
+        };
+        let (title, is_image_doc, subtitle) = self
+            .documents
+            .iter()
+            .find(|d| d.id == doc_id)
+            .or_else(|| self.selected_detail.as_ref().map(|d| &d.item).filter(|d| d.id == doc_id))
+            .map(|d| {
+                let is_img = d
+                    .mime_type
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("image/"));
+                let sub = d.original_file_name.clone();
+                (d.title.clone(), is_img, sub)
+            })
+            .unwrap_or_else(|| (format!("Dokument #{doc_id}"), false, None));
+
+        self.lightbox = Some(ImageLightbox {
+            title,
+            subtitle,
+            image: thumb,
+            zoom: 1.0,
+            loading_full: is_image_doc && self.app_handle.is_some(),
+            doc_id: Some(doc_id),
+        });
+
+        // For raster image documents, seamlessly upgrade thumbnail to full-resolution original.
+        if is_image_doc
+            && let Some(app_handle) = self.app_handle.clone()
+        {
+            let cfg = self.server_config();
+            let _ = rune::task::spawn("paperless-lightbox-full", move || {
+                let res = api::download_document_file(&cfg, doc_id, true, None);
+                app_handle.update(move |s: &mut State, _: &mut Tx| {
+                    let is_same = s
+                        .lightbox
+                        .as_ref()
+                        .is_some_and(|lb| lb.doc_id == Some(doc_id));
+                    if !is_same {
+                        return;
+                    }
+                    let full_img = match res {
+                        Ok(file) if !file.bytes.is_empty() => Some(
+                            s.ensure_image_cache()
+                                .load(Arc::<[u8]>::from(file.bytes)),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(lb) = s.lightbox.as_mut() {
+                        lb.loading_full = false;
+                        if let Some(img) = full_img {
+                            lb.image = img;
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    pub fn open_queue_image_lightbox(&mut self, queue_id: u64) {
+        let Some(doc) = self.queue.iter().find(|d| d.id == queue_id).cloned() else {
+            return;
+        };
+        if !doc.mime.starts_with("image/") {
+            return;
+        }
+        let img = if let Some(cached) = self.queue_previews.get(&queue_id).cloned() {
+            cached
+        } else if let Ok(bytes) = doc.handle.read_bytes()
+            && !bytes.is_empty()
+        {
+            let loaded = self.ensure_image_cache().load(Arc::<[u8]>::from(bytes));
+            self.queue_previews.insert(queue_id, loaded.clone());
+            loaded
+        } else {
+            return;
+        };
+
+        self.lightbox = Some(ImageLightbox {
+            title: doc.name,
+            subtitle: Some(format_bytes(doc.size_bytes)),
+            image: img,
+            zoom: 1.0,
+            loading_full: false,
+            doc_id: None,
+        });
+    }
+
+    pub fn close_lightbox(&mut self) {
+        self.lightbox = None;
+    }
+
+    pub fn zoom_lightbox_in(&mut self) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.zoom = (lb.zoom + 0.5).min(3.0);
+        }
+    }
+
+    pub fn zoom_lightbox_out(&mut self) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.zoom = (lb.zoom - 0.5).max(1.0);
+        }
+    }
+
+    pub fn reset_lightbox_zoom(&mut self) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.zoom = 1.0;
         }
     }
 
@@ -1510,9 +1669,19 @@ impl State {
             return;
         }
         self.queue.retain(|doc| doc.id != id);
+        self.queue_previews.remove(&id);
     }
 
     pub fn clear_finished(&mut self) {
+        let finished_ids: Vec<u64> = self
+            .queue
+            .iter()
+            .filter(|doc| doc.status.is_finished())
+            .map(|doc| doc.id)
+            .collect();
+        for id in finished_ids {
+            self.queue_previews.remove(&id);
+        }
         self.queue.retain(|doc| !doc.status.is_finished());
         if self.queue.is_empty() {
             self.status_message = "Warteschlange geleert.".to_string();

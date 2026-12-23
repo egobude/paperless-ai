@@ -208,6 +208,27 @@ fn populate_demo_chat(s: &mut State) {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.lightbox.is_some() {
+        match ev.key {
+            Key::Escape => {
+                s.close_lightbox();
+                return true;
+            }
+            Key::Command('+') | Key::Command('=') => {
+                s.zoom_lightbox_in();
+                return true;
+            }
+            Key::Command('-') => {
+                s.zoom_lightbox_out();
+                return true;
+            }
+            Key::Command('0') => {
+                s.reset_lightbox_zoom();
+                return true;
+            }
+            _ => {}
+        }
+    }
     match ev.key {
         Key::Command('o') => view::pick_documents(tx),
         Key::Command('d') => s.open_documents_tab(),
@@ -362,6 +383,10 @@ pub fn start() {
             ("default", |_| {}),
             ("chat-dark", populate_demo_chat),
             ("docs-dark", |s| populate_demo_documents(s, true)),
+            ("lightbox-dark", |s| {
+                populate_demo_documents(s, true);
+                s.open_document_lightbox(128);
+            }),
             ("docs-list", |s| populate_demo_documents(s, false)),
             ("send-ready", |s| {
                 s.appearance = ColorScheme::Dark;
@@ -669,5 +694,34 @@ mod tests {
         rt.pointer_up(px, py);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.chat_messages.len(), 2);
+    }
+
+    #[test]
+    fn clicking_document_preview_opens_zoomable_lightbox_and_closes_on_escape() {
+        let mut initial = State::default();
+        populate_demo_documents(&mut initial, true);
+        let mut rt = Runtime::new(initial, view::view, (980.0, 680.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("image-lightbox").is_none());
+        let (x, y) = rt.find("doc-preview-img").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.lightbox.is_some());
+        assert!(rt.find("image-lightbox").is_some());
+
+        let (zx, zy) = rt.find("lightbox-zoom-in").unwrap();
+        rt.pointer_down(zx, zy);
+        rt.pointer_up(zx, zy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.lightbox.as_ref().unwrap().zoom > 1.4);
+
+        let (cx, cy) = rt.find("lightbox-close-btn").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.lightbox.is_none());
     }
 }

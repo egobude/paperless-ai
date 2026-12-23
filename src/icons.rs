@@ -375,3 +375,35 @@ pub fn chat(size: f32, color: Color) -> El {
         color,
     )
 }
+
+/// Magnifying glass with plus (Zoom in / enlarge image).
+pub fn zoom_in(size: f32, color: Color) -> El {
+    stroke_icon(
+        &[
+            "M11 4.5 A6.5 6.5 0 1 0 11 17.5 A6.5 6.5 0 1 0 11 4.5 Z",
+            "M16 16 L20.5 20.5",
+            "M11 8.2 V13.8",
+            "M8.2 11 H13.8",
+        ],
+        size,
+        color,
+    )
+}
+
+/// Magnifying glass with minus (Zoom out).
+pub fn zoom_out(size: f32, color: Color) -> El {
+    stroke_icon(
+        &[
+            "M11 4.5 A6.5 6.5 0 1 0 11 17.5 A6.5 6.5 0 1 0 11 4.5 Z",
+            "M16 16 L20.5 20.5",
+            "M8.2 11 H13.8",
+        ],
+        size,
+        color,
+    )
+}
+
+/// Crisp X close icon (Lightbox close).
+pub fn close(size: f32, color: Color) -> El {
+    stroke_icon(&["M6 6 L18 18", "M18 6 L6 18"], size, color)
+}

@@ -18,8 +18,8 @@ use crate::api::{ChatRole, DocumentItem};
 use crate::icons;
 use crate::state::{
     ACCENT_LABELS, ARCHIVE_CHAT_PROMPTS, ActiveTab, ChatMessage, ChatScope, ConnectionBanner,
-    DOC_CHAT_PROMPTS, DOC_SORT_LABELS, QueueStatus, QueuedDocument, State, UPLOAD_PRESETS,
-    appearance_from_index, appearance_to_index, format_bytes,
+    DOC_CHAT_PROMPTS, DOC_SORT_LABELS, ImageLightbox, QueueStatus, QueuedDocument, State,
+    UPLOAD_PRESETS, appearance_from_index, appearance_to_index, format_bytes,
 };
 
 const DESKTOP_BREAKPOINT: f32 = 760.0;
@@ -330,6 +330,7 @@ fn connection_pill(s: &State, k: &Kit) -> El {
 }
 
 fn queue_item_row(
+    s: &State,
     doc: &QueuedDocument,
     t: tok::Theme,
     accent: Color,
@@ -350,17 +351,44 @@ fn queue_item_row(
         QueueStatus::Failed(_) => ("Fehler".to_string(), BadgeVariant::Danger),
     };
 
-    let file_icon = if doc.mime.starts_with("image/") {
-        icons::image(17.0, accent)
+    let is_image = doc.mime.starts_with("image/");
+    let icon_tile = if let Some(preview) = s.queue_previews.get(&doc_id) {
+        el()
+            .key(format!("queue-thumb-{doc_id}"))
+            .role("button")
+            .label(format!("Vorschau von {} vergrößern", doc.name))
+            .focusable(true)
+            .size(40.0, 40.0)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .fill(t.card)
+            .border(1.0, accent.alpha(0.45))
+            .hover(t.hover)
+            .press(t.press)
+            .pixels_fit(preview.pixels(), SurfaceFit::Fit)
+            .on_press(move |s: &mut State| s.open_queue_image_lightbox(doc_id))
+    } else if is_image {
+        el()
+            .key(format!("queue-thumb-{doc_id}"))
+            .role("button")
+            .label(format!("Vorschau von {} vergrößern", doc.name))
+            .focusable(true)
+            .size(40.0, 40.0)
+            .radius(8.0)
+            .fill(accent.alpha(0.12))
+            .hover(accent.alpha(0.22))
+            .press(t.press)
+            .center()
+            .on_press(move |s: &mut State| s.open_queue_image_lightbox(doc_id))
+            .child(icons::image(18.0, accent))
     } else {
-        icons::file_text(17.0, accent)
+        el()
+            .size(36.0, 36.0)
+            .radius(8.0)
+            .fill(accent.alpha(0.12))
+            .center()
+            .child(icons::file_text(17.0, accent))
     };
-    let icon_tile = el()
-        .size(34.0, 34.0)
-        .radius(8.0)
-        .fill(accent.alpha(0.12))
-        .center()
-        .child(file_icon);
 
     let short_mime = if doc.mime.contains("pdf") {
         "PDF"
@@ -615,7 +643,7 @@ fn queue_card(s: &State, t: tok::Theme, accent: Color, k: &Kit, is_desktop: bool
     } else {
         let mut list = col().w_full().gap(8.0);
         for doc in &s.queue {
-            list = list.child(queue_item_row(doc, t, accent, k, s.uploading, is_desktop));
+            list = list.child(queue_item_row(s, doc, t, accent, k, s.uploading, is_desktop));
         }
         card = card.child(list);
     }
@@ -1717,7 +1745,7 @@ fn doc_detail_pane(s: &State, t: tok::Theme, accent: Color, k: &Kit, show_back: 
     let doc_id = doc.id;
     let detail = s.selected_detail.as_ref().filter(|d| d.item.id == doc_id);
 
-    // Visual preview box (rendered thumbnail from Paperless-AI)
+    // Visual preview box (rendered thumbnail from Paperless-AI; click to enlarge in Lightbox)
     let mut preview_box = el()
         .key("doc-preview-img")
         .w_full()
@@ -1728,7 +1756,38 @@ fn doc_detail_pane(s: &State, t: tok::Theme, accent: Color, k: &Kit, show_back: 
         .border(1.0, t.card_border)
         .center();
     if let Some(img) = s.thumbnails.get(&doc_id) {
-        preview_box = preview_box.pixels_fit(img.pixels(), SurfaceFit::Fit);
+        let zoom_pill = row()
+            .px(8.0)
+            .py(4.0)
+            .center_y()
+            .gap(5.0)
+            .radius(999.0)
+            .fill(Color::srgba_u8(15, 23, 42, 200))
+            .border(1.0, Color::srgba_u8(255, 255, 255, 45))
+            .child(icons::zoom_in(13.0, Color::srgba_u8(255, 255, 255, 240)))
+            .child(
+                text("Vergrößern")
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(Color::srgba_u8(255, 255, 255, 240)),
+            );
+
+        preview_box = preview_box
+            .role("button")
+            .label("Vorschau vergrößern")
+            .focusable(true)
+            .hover(t.hover)
+            .press(t.press)
+            .pixels_fit(img.pixels(), SurfaceFit::Fit)
+            .on_press(move |s: &mut State| s.open_document_lightbox(doc_id))
+            .child(
+                col()
+                    .w_full()
+                    .h_full()
+                    .px(10.0)
+                    .py(10.0)
+                    .child(el().grow(1.0))
+                    .child(row().w_full().child(el().grow(1.0)).child(zoom_pill)),
+            );
     } else if s.thumb_failed.contains(&doc_id) {
         preview_box = preview_box.child(
             col()
@@ -2470,7 +2529,7 @@ fn chat_workspace(s: &State, t: tok::Theme, accent: Color, k: &Kit, is_desktop: 
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec::default())
+        .scroll(ScrollSpec::stick_bottom())
         .pr(2.0)
         .child(feed_inner);
 
@@ -3033,6 +3092,240 @@ fn mobile_layout(
     shell
 }
 
+fn image_lightbox_overlay(
+    lb: &ImageLightbox,
+    t: tok::Theme,
+    accent: Color,
+    win_size: (f32, f32),
+    safe_area: [f32; 4],
+) -> El {
+    let [top_inset, right_inset, bottom_inset, left_inset] = safe_area;
+    let white = Color::srgba_u8(248, 250, 252, 255);
+    let muted = Color::srgba_u8(180, 190, 204, 255);
+    let bar_bg = Color::srgba_u8(20, 24, 30, 235);
+    let bar_border = Color::srgba_u8(255, 255, 255, 30);
+    let ctrl_bg = Color::srgba_u8(36, 42, 52, 240);
+    let ctrl_hover = Color::srgba_u8(54, 63, 78, 245);
+
+    let zoom_pct = format!("{}%", (lb.zoom * 100.0).round() as u32);
+    let can_zoom_out = lb.zoom > 1.01;
+    let can_zoom_in = lb.zoom < 2.99;
+
+    let lb_btn = |key: &'static str,
+                  label: &'static str,
+                  icon: El,
+                  text_label: Option<String>,
+                  disabled: bool,
+                  action: fn(&mut State)| {
+        let mut b = row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(!disabled)
+            .h(34.0)
+            .px(10.0)
+            .center()
+            .gap(6.0)
+            .radius(9.0)
+            .fill(ctrl_bg)
+            .border(1.0, bar_border)
+            .child(icon);
+        if let Some(txt) = text_label {
+            b = b.child(text(txt).font(type_::LABEL).color(white));
+        }
+        if disabled {
+            b.opacity(0.4)
+        } else {
+            b.hover(ctrl_hover).press(t.press).on_press(action)
+        }
+    };
+
+    let mut title_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(lb.title.clone()).font(type_::TITLE).color(white).wrap());
+    if lb.loading_full {
+        title_col = title_col.child(
+            text("Lade Originalauflösung…")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(accent),
+        );
+    } else if let Some(sub) = &lb.subtitle {
+        title_col = title_col.child(
+            text(sub.clone())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(muted),
+        );
+    }
+
+    let top_bar = row()
+        .key("lightbox-header")
+        .w_full()
+        .pt(12.0 + top_inset)
+        .pb(12.0)
+        .pl(16.0 + left_inset)
+        .pr(16.0 + right_inset)
+        .center_y()
+        .gap(10.0)
+        .fill(bar_bg)
+        .child(title_col)
+        .child(
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(lb_btn(
+                    "lightbox-zoom-out",
+                    "Verkleinern",
+                    icons::zoom_out(16.0, white),
+                    None,
+                    !can_zoom_out,
+                    State::zoom_lightbox_out,
+                ))
+                .child(
+                    row()
+                        .key("lightbox-zoom-reset")
+                        .role("button")
+                        .label("Zoom zurücksetzen")
+                        .focusable(true)
+                        .h(34.0)
+                        .px(10.0)
+                        .center()
+                        .radius(9.0)
+                        .fill(ctrl_bg)
+                        .border(1.0, bar_border)
+                        .hover(ctrl_hover)
+                        .press(t.press)
+                        .on_press(State::reset_lightbox_zoom)
+                        .child(text(zoom_pct).font(type_::LABEL).color(white)),
+                )
+                .child(lb_btn(
+                    "lightbox-zoom-in",
+                    "Vergrößern",
+                    icons::zoom_in(16.0, white),
+                    None,
+                    !can_zoom_in,
+                    State::zoom_lightbox_in,
+                ))
+                .child(lb_btn(
+                    "lightbox-close-btn",
+                    "Schließen",
+                    icons::close(16.0, white),
+                    None,
+                    false,
+                    State::close_lightbox,
+                )),
+        );
+
+    let (win_w, win_h) = win_size;
+    let stage_w = (win_w - left_inset - right_inset - 32.0).max(240.0);
+    let stage_h = (win_h - top_inset - bottom_inset - 150.0).max(240.0);
+
+    let stage = if lb.zoom <= 1.01 {
+        col()
+            .key("lightbox-stage")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(16.0)
+            .py(12.0)
+            .center()
+            .child(
+                el()
+                    .key("lightbox-image")
+                    .role("button")
+                    .label("Bild vergrößern")
+                    .focusable(true)
+                    .w_full()
+                    .h_full()
+                    .radius(10.0)
+                    .clip_rounded(10.0)
+                    .pixels_fit(lb.image.pixels(), SurfaceFit::Fit)
+                    .on_press(|s: &mut State| s.zoom_lightbox_in()),
+            )
+    } else {
+        let zoomed_w = stage_w * lb.zoom;
+        let zoomed_h = stage_h * lb.zoom;
+        col()
+            .key("lightbox-stage")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .px(16.0)
+            .py(12.0)
+            .child(
+                el()
+                    .key("lightbox-image")
+                    .role("button")
+                    .label("Zoom zurücksetzen")
+                    .focusable(true)
+                    .size(zoomed_w, zoomed_h)
+                    .self_center()
+                    .radius(10.0)
+                    .clip_rounded(10.0)
+                    .pixels_fit(lb.image.pixels(), SurfaceFit::Fit)
+                    .on_press(State::reset_lightbox_zoom),
+            )
+    };
+
+    let mut footer = row()
+        .key("lightbox-footer")
+        .w_full()
+        .pt(10.0)
+        .pb(12.0 + bottom_inset)
+        .pl(16.0 + left_inset)
+        .pr(16.0 + right_inset)
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .fill(bar_bg)
+        .child(
+            text("Klick aufs Bild: Zoom · Esc oder ×: Schließen")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(muted)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+
+    if lb.doc_id.is_some() {
+        footer = footer.child(
+            row()
+                .key("lightbox-open-file-btn")
+                .role("button")
+                .label("Originaldatei öffnen")
+                .focusable(true)
+                .h(32.0)
+                .px(12.0)
+                .center()
+                .gap(6.0)
+                .radius(9.0)
+                .fill(accent)
+                .hover(accent.alpha(0.88))
+                .press(t.press)
+                .on_press(|s: &mut State| {
+                    s.close_lightbox();
+                    s.open_selected_document_file();
+                })
+                .child(icons::eye(14.0, t.knob))
+                .child(text("Datei öffnen").font(type_::LABEL).color(t.knob)),
+        );
+    }
+
+    col()
+        .key("image-lightbox")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(Color::srgba_u8(8, 10, 14, 236))
+        .child(top_bar)
+        .child(el().w_full().h(1.0).fill(bar_border))
+        .child(stage)
+        .child(el().w_full().h(1.0).fill(bar_border))
+        .child(footer)
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = resolved_dark(s.appearance, cx);
     let t = tok::theme(dark);
@@ -3043,10 +3336,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         accent,
     });
 
-    let (win_w, _) = cx.window_size();
-    let is_desktop = !cfg!(target_os = "android") && win_w >= DESKTOP_BREAKPOINT;
+    let win_size = cx.window_size();
+    let safe_area = cx.safe_area();
+    let is_desktop = !cfg!(target_os = "android") && win_size.0 >= DESKTOP_BREAKPOINT;
 
-    #[allow(unused_mut)]
     let mut root = col()
         .key("window")
         .w_full()
@@ -3066,7 +3359,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(el().w_full().h(1.0).fill(t.separator));
     }
 
-    if is_desktop {
+    root = if is_desktop {
         root.child(desktop_layout(s, t, dark, accent, &k))
     } else {
         root.child(mobile_layout(
@@ -3075,8 +3368,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             dark,
             accent,
             &k,
-            cx.safe_area(),
+            safe_area,
             cx.keyboard_inset(),
         ))
+    };
+
+    if let Some(lb) = &s.lightbox {
+        root = root.child(image_lightbox_overlay(lb, t, accent, win_size, safe_area));
     }
+    root
 }

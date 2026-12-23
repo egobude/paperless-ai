@@ -194,6 +194,22 @@ pub struct QueuedDocument {
     pub status: QueueStatus,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadNoticeKind {
+    Success,
+    Partial,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadConfirmation {
+    pub id: u64,
+    pub kind: UploadNoticeKind,
+    pub title: String,
+    pub detail: String,
+    pub uploaded_doc_id: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ConnectionBanner {
     #[default]
@@ -415,6 +431,8 @@ pub struct State {
     pub uploading: bool,
     pub status_message: String,
     pub recent_uploads: Vec<String>,
+    pub upload_confirmation: Option<UploadConfirmation>,
+    pub next_confirmation_id: u64,
 
     // Fullscreen image lightbox overlay
     pub lightbox: Option<ImageLightbox>,
@@ -530,6 +548,8 @@ impl State {
                 "Bitte in den Einstellungen Server-URL und API-Key hinterlegen.".to_string()
             },
             recent_uploads: Vec::new(),
+            upload_confirmation: None,
+            next_confirmation_id: 1,
             lightbox: None,
             doc_search: TextEdit::new(""),
             doc_sort_idx: 0,
@@ -2043,6 +2063,54 @@ impl State {
         }
     }
 
+    pub fn show_upload_confirmation(
+        &mut self,
+        kind: UploadNoticeKind,
+        title: String,
+        detail: String,
+        uploaded_doc_id: Option<u64>,
+    ) {
+        let id = self.next_confirmation_id;
+        self.next_confirmation_id += 1;
+        self.upload_confirmation = Some(UploadConfirmation {
+            id,
+            kind,
+            title,
+            detail,
+            uploaded_doc_id,
+        });
+
+        if let Some(handle) = self.app_handle.clone() {
+            let _ = rune::task::spawn("paperless-upload-toast-timer", move || {
+                std::thread::sleep(Duration::from_secs(7));
+                handle.update(move |s: &mut State, _: &mut Tx| {
+                    if s.upload_confirmation.as_ref().is_some_and(|c| c.id == id) {
+                        s.upload_confirmation = None;
+                    }
+                });
+            });
+        }
+    }
+
+    pub fn dismiss_upload_confirmation(&mut self) {
+        self.upload_confirmation = None;
+    }
+
+    pub fn open_uploaded_documents(&mut self) {
+        let doc_id = self
+            .upload_confirmation
+            .as_ref()
+            .and_then(|c| c.uploaded_doc_id);
+        self.upload_confirmation = None;
+        self.docs_dirty = true;
+        self.open_documents_tab();
+        if let Some(id) = doc_id
+            && self.documents.iter().any(|d| d.id == id)
+        {
+            self.select_document(id);
+        }
+    }
+
     pub fn start_upload(&mut self) {
         if self.uploading {
             return;
@@ -2073,20 +2141,48 @@ impl State {
             return;
         }
 
+        self.upload_confirmation = None;
         let opts = self.upload_options();
         let Some(handle) = self.app_handle.clone() else {
+            let total = jobs.len();
+            let mut last_doc_id = None;
+            let mut first_name = None;
             for (id, _, name, _) in jobs {
+                if first_name.is_none() {
+                    first_name = Some(name.clone());
+                }
+                let doc_id = 100 + id;
+                last_doc_id = Some(doc_id);
                 self.apply_upload_result(
                     id,
                     Ok(UploadItemResult {
                         filename: name,
                         status: "stored".into(),
-                        document_id: Some(100 + id),
+                        document_id: Some(doc_id),
                         reason: None,
                     }),
                 );
             }
+            let title = if total == 1 {
+                "Dokument erfolgreich hochgeladen".to_string()
+            } else {
+                format!("{total} Dokumente erfolgreich hochgeladen")
+            };
+            let detail = if total == 1 {
+                format!(
+                    "{} wurde an Paperless-AI übertragen.",
+                    first_name.unwrap_or_else(|| "Dokument".into())
+                )
+            } else {
+                format!("Alle {total} Dokumente wurden an Paperless-AI übertragen.")
+            };
             self.status_message = "Upload simuliert (Headless).".to_string();
+            self.show_upload_confirmation(
+                UploadNoticeKind::Success,
+                title,
+                detail,
+                if total == 1 { last_doc_id } else { None },
+            );
             return;
         };
 
@@ -2102,6 +2198,9 @@ impl State {
         if let Err(err) = rune::task::spawn("paperless-upload", move || {
             let mut ok_count = 0usize;
             let mut fail_count = 0usize;
+            let mut last_doc_id: Option<u64> = None;
+            let mut first_ok_name: Option<String> = None;
+            let mut first_error: Option<String> = None;
 
             for (doc_id, file_handle, name, mime) in jobs {
                 handle.update(move |s: &mut State, _: &mut Tx| {
@@ -2110,6 +2209,7 @@ impl State {
                     }
                 });
 
+                let item_name = name.clone();
                 let outcome = file_handle
                     .read_bytes()
                     .map_err(|e| format!("Datei konnte nicht gelesen werden: {e}"))
@@ -2128,8 +2228,31 @@ impl State {
                     });
 
                 match &outcome {
-                    Ok(res) if res.status != "failed" && res.status != "rejected" => ok_count += 1,
-                    _ => fail_count += 1,
+                    Ok(res) if res.status != "failed" && res.status != "rejected" => {
+                        ok_count += 1;
+                        if first_ok_name.is_none() {
+                            first_ok_name = Some(res.filename.clone());
+                        }
+                        if res.document_id.is_some() {
+                            last_doc_id = res.document_id;
+                        }
+                    }
+                    Ok(res) => {
+                        fail_count += 1;
+                        if first_error.is_none() {
+                            first_error = Some(format!(
+                                "{}: {}",
+                                res.filename,
+                                res.reason.clone().unwrap_or_else(|| res.status.clone())
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        fail_count += 1;
+                        if first_error.is_none() {
+                            first_error = Some(format!("{item_name}: {err}"));
+                        }
+                    }
                 }
 
                 handle.update(move |s: &mut State, _: &mut Tx| {
@@ -2143,18 +2266,54 @@ impl State {
                 format!("{ok_count} gesendet, {fail_count} fehlgeschlagen (von {total}).")
             };
 
+            let (kind, title, detail) = if fail_count == 0 {
+                let title = if ok_count == 1 {
+                    "Dokument erfolgreich hochgeladen".to_string()
+                } else {
+                    format!("{ok_count} Dokumente erfolgreich hochgeladen")
+                };
+                let detail = if ok_count == 1 {
+                    let id_suffix = last_doc_id
+                        .map(|n| format!(" (#{n})"))
+                        .unwrap_or_default();
+                    format!(
+                        "{}{id_suffix} wurde in Paperless-AI gespeichert.",
+                        first_ok_name.unwrap_or_else(|| "Dokument".into())
+                    )
+                } else {
+                    format!("Alle {ok_count} Dateien wurden erfolgreich an Paperless-AI übertragen.")
+                };
+                (UploadNoticeKind::Success, title, detail)
+            } else if ok_count > 0 {
+                (
+                    UploadNoticeKind::Partial,
+                    format!("{ok_count} von {total} Dokumenten hochgeladen"),
+                    format!("{fail_count} fehlgeschlagen – Details siehe Warteschlange."),
+                )
+            } else {
+                (
+                    UploadNoticeKind::Error,
+                    "Upload fehlgeschlagen".to_string(),
+                    first_error.unwrap_or_else(|| {
+                        format!("{fail_count} Dokument(e) konnten nicht gesendet werden.")
+                    }),
+                )
+            };
+
             let note = Notification::new(format!("upload-{stamp}"), "Paperless-AI Upload")
                 .body(summary.clone())
                 .group(NOTIFY_GROUP)
                 .expires_after(Duration::from_secs(6));
             let _ = rune_notify::post(&note);
 
+            let single_doc_id = if ok_count == 1 { last_doc_id } else { None };
             handle.update(move |s: &mut State, _: &mut Tx| {
                 s.uploading = false;
                 if ok_count > 0 {
                     s.docs_dirty = true;
                 }
                 s.status_message = summary;
+                s.show_upload_confirmation(kind, title, detail, single_doc_id);
             });
         }) {
             self.uploading = false;

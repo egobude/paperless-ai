@@ -19,8 +19,8 @@ use crate::icons;
 use crate::state::{
     ACCENT_LABELS, ARCHIVE_CHAT_PROMPTS, ActiveTab, ChatMessage, ChatScope, ConnectionBanner,
     DOC_CHAT_PROMPTS, DOC_SORT_LABELS, ImageLightbox, LIGHTBOX_MAX_ZOOM, QueueStatus,
-    QueuedDocument, State, UPLOAD_PRESETS, appearance_from_index, appearance_to_index,
-    format_bytes,
+    QueuedDocument, State, UPLOAD_PRESETS, UploadConfirmation, UploadNoticeKind,
+    appearance_from_index, appearance_to_index, format_bytes,
 };
 
 const DESKTOP_BREAKPOINT: f32 = 760.0;
@@ -3329,6 +3329,147 @@ fn image_lightbox_overlay(
         .child(footer)
 }
 
+fn upload_confirmation_toast(
+    conf: &UploadConfirmation,
+    t: tok::Theme,
+    dark: bool,
+    win_size: (f32, f32),
+    safe_area: [f32; 4],
+    is_desktop: bool,
+) -> El {
+    let [top_inset, right_inset, _bottom_inset, left_inset] = safe_area;
+    let (tone, icon_el) = match conf.kind {
+        UploadNoticeKind::Success => {
+            let green = if dark {
+                Color::srgba_u8(34, 197, 94, 255)
+            } else {
+                Color::srgba_u8(22, 163, 74, 255)
+            };
+            (green, icons::check(17.0, Color::WHITE))
+        }
+        UploadNoticeKind::Partial => {
+            let amber = if dark {
+                Color::srgba_u8(245, 158, 11, 255)
+            } else {
+                Color::srgba_u8(217, 119, 6, 255)
+            };
+            (amber, icons::check(17.0, Color::WHITE))
+        }
+        UploadNoticeKind::Error => {
+            let red = if dark {
+                Color::srgba_u8(239, 68, 68, 255)
+            } else {
+                Color::srgba_u8(220, 38, 38, 255)
+            };
+            (red, icons::close(15.0, Color::WHITE))
+        }
+    };
+
+    let (win_w, _) = win_size;
+    let titlebar_h = if cfg!(target_os = "android") { 0.0 } else { 40.0 };
+    let (x, y, width) = if is_desktop {
+        let w = 430.0_f32.min((win_w - 32.0).max(260.0));
+        ((win_w - w - 18.0).max(16.0), 12.0 + titlebar_h, w)
+    } else {
+        let w = (win_w - left_inset - right_inset - 24.0).max(240.0);
+        (12.0 + left_inset, 12.0 + top_inset + titlebar_h, w)
+    };
+
+    let card_bg = if dark {
+        Color::srgba_u8(24, 30, 38, 250)
+    } else {
+        Color::srgba_u8(255, 255, 255, 252)
+    };
+
+    let badge = el()
+        .size(34.0, 34.0)
+        .radius(17.0)
+        .fill(tone)
+        .center()
+        .child(icon_el);
+
+    let mut actions = row().center_y().gap(6.0);
+    if conf.kind != UploadNoticeKind::Error {
+        actions = actions.child(
+            row()
+                .key("upload-confirm-open-btn")
+                .role("button")
+                .label("Hochgeladene Dokumente ansehen")
+                .focusable(true)
+                .h(if is_desktop { 30.0 } else { 34.0 })
+                .px(10.0)
+                .center()
+                .gap(5.0)
+                .radius(8.0)
+                .fill(tone.alpha(if dark { 0.22 } else { 0.14 }))
+                .border(1.0, tone.alpha(0.45))
+                .hover(tone.alpha(0.32))
+                .press(t.press)
+                .on_press(State::open_uploaded_documents)
+                .child(
+                    text("Ansehen")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(tone),
+                ),
+        );
+    }
+
+    let close_size = if is_desktop { 30.0 } else { 34.0 };
+    actions = actions.child(
+        row()
+            .key("upload-confirm-close-btn")
+            .role("button")
+            .label("Bestätigung schließen")
+            .focusable(true)
+            .size(close_size, close_size)
+            .center()
+            .radius(8.0)
+            .hover(t.hover)
+            .press(t.press)
+            .on_press(State::dismiss_upload_confirmation)
+            .child(icons::close(15.0, t.text_secondary)),
+    );
+
+    row()
+        .key("upload-confirmation-toast")
+        .role("status")
+        .label(conf.title.clone())
+        .absolute(x, y)
+        .w(width)
+        .px(14.0)
+        .py(12.0)
+        .center_y()
+        .gap(12.0)
+        .radius(14.0)
+        .fill(card_bg)
+        .border(1.5, tone.alpha(if dark { 0.72 } else { 0.65 }))
+        .shadow(
+            10.0,
+            24.0,
+            Color::srgba_u8(0, 0, 0, if dark { 140 } else { 42 }),
+        )
+        .child(badge)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(conf.title.clone())
+                        .font(type_::TITLE)
+                        .color(t.text)
+                        .wrap(),
+                )
+                .child(
+                    text(conf.detail.clone())
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(actions)
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = resolved_dark(s.appearance, cx);
     let t = tok::theme(dark);
@@ -3375,6 +3516,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             cx.keyboard_inset(),
         ))
     };
+
+    if let Some(conf) = &s.upload_confirmation {
+        root = root.child(upload_confirmation_toast(
+            conf, t, dark, win_size, safe_area, is_desktop,
+        ));
+    }
 
     if let Some(lb) = &s.lightbox {
         root = root.child(image_lightbox_overlay(

@@ -415,6 +415,35 @@ pub fn start() {
                 s.recent_uploads
                     .push("Gespeichert: Stromrechnung_2026.pdf (#128)".into());
             }),
+            ("upload-confirmed", |s| {
+                s.appearance = ColorScheme::Dark;
+                s.accent_idx = 4;
+                s.server_url = rune::TextEdit::new("http://192.168.178.67:30226");
+                s.api_key = rune::TextEdit::new("pai_demo_key_12345");
+                s.connection = ConnectionBanner::Connected {
+                    version: "4.6.0".into(),
+                    authenticated: true,
+                    archive_mode: "builtin".into(),
+                };
+                let pdf = FileHandle::from_bytes("Stromrechnung_2026.pdf", b"%PDF-1.4 demo".to_vec())
+                    .with_mime("application/pdf");
+                s.enqueue_handles(vec![pdf]);
+                if let Some(first) = s.queue.first_mut() {
+                    first.status = QueueStatus::Stored { doc_id: Some(128) };
+                }
+                s.status_message =
+                    "1 von 1 Dokument(en) erfolgreich an Paperless-AI gesendet.".to_string();
+                s.recent_uploads
+                    .push("Gespeichert: Stromrechnung_2026.pdf (#128)".into());
+                s.upload_confirmation = Some(crate::state::UploadConfirmation {
+                    id: 1,
+                    kind: crate::state::UploadNoticeKind::Success,
+                    title: "Dokument erfolgreich hochgeladen".into(),
+                    detail: "Stromrechnung_2026.pdf (#128) wurde in Paperless-AI gespeichert."
+                        .into(),
+                    uploaded_doc_id: Some(128),
+                });
+            }),
             ("settings-light", |s| {
                 s.tab = ActiveTab::Settings;
                 s.appearance = ColorScheme::Light;
@@ -541,6 +570,27 @@ mod tests {
         assert_eq!(s.pending_count(), 0);
         assert_eq!(s.finished_count(), 1);
         assert_eq!(s.recent_uploads.len(), 1);
+        let conf = s
+            .upload_confirmation
+            .as_ref()
+            .expect("upload confirmation should appear after upload");
+        assert_eq!(conf.kind, crate::state::UploadNoticeKind::Success);
+        assert!(conf.title.contains("erfolgreich hochgeladen"));
+
+        // Verify confirmation toast renders and actions work in UI (Mobile & Desktop).
+        let mut rt = Runtime::new(s, view::view, (390.0, 844.0), Env::new(true, 3.0));
+        rt.frame(0.0);
+        assert!(rt.find("upload-confirmation-toast").is_some());
+        assert!(rt.find("upload-confirm-open-btn").is_some());
+        assert!(rt.find("upload-confirm-close-btn").is_some());
+
+        let (ox, oy) = rt.find("upload-confirm-open-btn").unwrap();
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tab, ActiveTab::Documents);
+        assert!(rt.state.upload_confirmation.is_none());
+        assert!(rt.find("upload-confirmation-toast").is_none());
     }
 
     #[test]
